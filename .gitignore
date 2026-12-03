@@ -1,0 +1,61 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+@eaDir
+
+# Xcode & Build Artifacts
+.build
+.build/
+**/.build/
+**/.build
+.swiftpm/
+.vscode/
+build/
+DerivedData/
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+*.xcworkspace
+!default.xcworkspace
+*.xcuserdata
+*.xccheckout
+*.moved-aside
+*.app
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Whisper Model Weights (Do not commit binary model files)
+*.bin
+*.bin.*
+*.ggml
+*.gguf
+models/
+
+# Python Virtual Environments & Cache
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+dictate.log
+dictate.err
+/tmp/whisper_dictation.wav
+backup-before-filter-repo-*.bundle
+.githooks/denylist.txt
+
+# Security & Private exclusions
+private/
+00 Private/
+99 Private/
+.architecture/
+*.pem
+*.key
+*.env
