@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a crash, audio issue, or unexpected behavior in Project Echo
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Do **not** attach `~/Library/Logs/ProjectEcho/transcripts.log` - it contains your spoken text.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Press Cmd+Shift+D to start dictation
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Echo Version
+      placeholder: "e.g. 1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS Version & Mac Model
+      placeholder: "e.g. macOS 15.3, MacBook Pro M3 Pro"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant operational logs (optional)
+      description: You may paste relevant lines from `~/Library/Logs/ProjectEcho/activity.log` (never `transcripts.log`).
+      render: text

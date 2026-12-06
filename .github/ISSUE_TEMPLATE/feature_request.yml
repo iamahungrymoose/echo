@@ -1,0 +1,24 @@
+name: Feature Request
+description: Suggest an enhancement or new capability for Project Echo
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      description: Describe the feature or workflow improvement you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Why is this useful?
+      description: Explain the use case or problem this solves.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or Notes (optional)
+      description: Any workarounds, UI ideas, or constraints (e.g. privacy/offline considerations).
