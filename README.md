@@ -168,6 +168,13 @@ The code handling sensitive macOS permissions is open and inspectable:
 
 *Every file above is created with owner-only (`0600`) permissions. Only `activity.log`/`activity.log.1` are included in the in-app diagnostics export; `transcripts.log` and the audio cache are excluded.*
 
+### 4. Static Analysis & Build Verification
+| Check | Scope & Tooling | Result (`v1.0.1`) |
+| :--- | :--- | :--- |
+| **Static Security Scan** | Semgrep (`p/swift`, `p/secrets`, `p/security-audit`, plus custom rules banning `Process`/`NSTask`/`system`/`popen` and hardcoded user paths) across `Echo/Sources/Echo` and `Scripts/` | **0 findings** (98 rules run on 57 files, 2026-12-06) |
+| **Signing & Notarization** | Developer ID Application + Hardened Runtime + Apple Notary Service (`notarytool` + `stapler`) | **Accepted** (`spctl` Gatekeeper verified) |
+| **Vulnerability Reporting** | Private reporting via GitHub Security Advisories | See [SECURITY.md](SECURITY.md) |
+
 ---
 
 ## 📁 Repository Architecture
