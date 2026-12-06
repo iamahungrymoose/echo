@@ -1,0 +1,27 @@
+rules:
+  - id: echo-prohibit-shell-execution
+    languages: [swift]
+    severity: ERROR
+    message: "Project Echo prohibits spawning external processes or shell commands."
+    pattern-either:
+      - pattern: Process(...)
+      - pattern: NSTask(...)
+      - pattern: system(...)
+      - pattern: popen(...)
+    paths:
+      include:
+        - "**/Echo/Sources/Echo/**"
+
+  - id: echo-no-hardcoded-user-paths
+    languages: [swift, bash]
+    severity: ERROR
+    message: "Hardcoded personal filesystem paths must not be committed to Project Echo."
+    patterns:
+      - pattern-regex: '/Users/[a-zA-Z0-9_-]+/'
+    paths:
+      include:
+        - "**/Echo/Sources/Echo/**"
+        - "**/Scripts/**"
+      exclude:
+        - "**/backup-*"
+        - "**/*.md"

@@ -175,6 +175,13 @@ The code handling sensitive macOS permissions is open and inspectable:
 | **Signing & Notarization** | Developer ID Application + Hardened Runtime + Apple Notary Service (`notarytool` + `stapler`) | **Accepted** (`spctl` Gatekeeper verified) |
 | **Vulnerability Reporting** | Private reporting via GitHub Security Advisories | See [SECURITY.md](SECURITY.md) |
 
+> **Why Semgrep?** Because Echo runs with Microphone, System Audio, and Accessibility permissions, every release is statically audited with [Semgrep](.semgrep.yml) in addition to runtime checks. Custom rules in `.semgrep.yml` explicitly prohibit spawning external shell commands or subprocesses (`Process`, `NSTask`, `system`, `popen`) inside the Swift app and block hardcoded personal paths, while community rulesets (`p/swift`, `p/secrets`, `p/security-audit`) audit for secrets and unsafe patterns.
+>
+> You can re-run the same scan locally:
+> ```bash
+> semgrep scan --config .semgrep.yml --config p/swift --config p/secrets --config p/security-audit --metrics=off Echo/Sources/Echo Scripts
+> ```
+
 ---
 
 ## 📁 Repository Architecture

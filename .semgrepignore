@@ -1,0 +1,11 @@
+# Project Echo — Semgrep Ignore Patterns
+# Exclude vendored third-party C/C++ whisper.cpp & ggml engine
+Echo/Sources/CWhisper/
+
+# Build artifacts & Swift Package Manager state
+Echo/.build/
+.build/
+
+# Backups, mock archives & bundles
+backup-*.bundle
+*.tar.gz
