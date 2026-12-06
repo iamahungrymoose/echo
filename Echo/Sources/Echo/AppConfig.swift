@@ -2,15 +2,15 @@ import Foundation
 
 ///Neural Engine encoder offload preference.
 public enum NeuralEnginePreference: String, Codable, Sendable, CaseIterable {
-    case auto = "auto"
     case off = "off"
+    case auto = "auto"
 
     public var displayName: String {
         switch self {
-        case .auto:
-            return "Auto (Neural Engine + GPU)"
         case .off:
             return "GPU Only (Metal)"
+        case .auto:
+            return "Auto (Neural Engine + GPU)"
         }
     }
 }
@@ -85,7 +85,7 @@ public struct AppConfig: Codable, Sendable {
     }
 
  //MARK: - Version & Build Identity
-    public static let appVersion = "1.0.0"
+    public static let appVersion = "1.0.1"
     public static var fullVersionString: String {
         "Version \(appVersion)"
     }
@@ -119,7 +119,7 @@ public struct AppConfig: Codable, Sendable {
         translationEnabled: false,
         translationTargetLanguage: "en",
         audioInputMode: .microphone,
-        neuralEngineEncoder: .auto,
+        neuralEngineEncoder: .off,
         speakerDiarizationDefault: false
     )
     
@@ -145,7 +145,7 @@ public struct AppConfig: Codable, Sendable {
         translationEnabled: Bool = false,
         translationTargetLanguage: String = "en",
         audioInputMode: AudioInputMode = .microphone,
-        neuralEngineEncoder: NeuralEnginePreference = .auto,
+        neuralEngineEncoder: NeuralEnginePreference = .off,
         speakerDiarizationDefault: Bool = false,
         secondaryAction: HotkeyAction = .meetingMode
     ) {

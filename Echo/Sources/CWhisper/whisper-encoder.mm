@@ -6,6 +6,7 @@
 #import "whisper-encoder-impl.h"
 
 #import <CoreML/CoreML.h>
+#import <os/log.h>
 
 #include <stdlib.h>
 
@@ -62,7 +63,12 @@ void whisper_coreml_encode(
     ];
 
     @autoreleasepool {
-        whisper_encoder_implOutput * outCoreML = [(__bridge id) ctx->data predictionFromLogmel_data:inMultiArray error:nil];
+        NSError * err = nil;
+        whisper_encoder_implOutput * outCoreML = [(__bridge id) ctx->data predictionFromLogmel_data:inMultiArray error:&err];
+        if (!outCoreML || !outCoreML.output) {
+            os_log_error(OS_LOG_DEFAULT, "whisper_coreml_encode prediction failed: %{public}@", err ? err.localizedDescription : @"nil output");
+            return;
+        }
 
         memcpy(out, outCoreML.output.dataPointer, outCoreML.output.count * sizeof(float));
     }

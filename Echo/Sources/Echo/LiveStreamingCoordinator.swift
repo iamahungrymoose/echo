@@ -967,14 +967,14 @@ public final class LiveStreamingCoordinator: ObservableObject, @unchecked Sendab
                 if let d = detected {
                     DispatchQueue.main.async { self.detectedLanguage = d }
                 }
-                if !orig.isEmpty && !WhisperEngine.isStandaloneOutroPhrase(orig) {
+                if !orig.isEmpty && !WhisperEngine.isPureMusicOrNonSpeech(orig) && !WhisperEngine.isStandaloneOutroPhrase(orig) {
                     stateLock.lock()
                     let stillCurrent = (self.sessionGeneration == stopGeneration)
                     let priorForTrailing = self.pendingProvisionalPhrase ?? self.lastCommittedPhrase
                     stateLock.unlock()
                     if stillCurrent {
                         let cleanTrailing = LiveStreamingCoordinator.deduplicateOverlap(incoming: orig, prior: priorForTrailing)
-                        if !cleanTrailing.isEmpty && !WhisperEngine.isStandaloneOutroPhrase(cleanTrailing) {
+                        if !cleanTrailing.isEmpty && !WhisperEngine.isPureMusicOrNonSpeech(cleanTrailing) && !WhisperEngine.isStandaloneOutroPhrase(cleanTrailing) {
                             let isDedupTrimmed = (cleanTrailing != orig)
                             var segFlags: [String] = []
                             var segT0 = chunkStartCs
@@ -1019,7 +1019,7 @@ public final class LiveStreamingCoordinator: ObservableObject, @unchecked Sendab
                     language: language
                 )
                 let phrase = segments.map { $0.text }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-                if !phrase.isEmpty && !WhisperEngine.isStandaloneOutroPhrase(phrase) {
+                if !phrase.isEmpty && !WhisperEngine.isPureMusicOrNonSpeech(phrase) && !WhisperEngine.isStandaloneOutroPhrase(phrase) {
                     stateLock.lock()
                     let stillCurrent = (self.sessionGeneration == stopGeneration)
                     let priorForTrailing = self.pendingProvisionalPhrase ?? self.lastCommittedPhrase
@@ -1027,7 +1027,7 @@ public final class LiveStreamingCoordinator: ObservableObject, @unchecked Sendab
                     stateLock.unlock()
                     if stillCurrent {
                         let cleanTrailing = LiveStreamingCoordinator.deduplicateOverlap(incoming: phrase, prior: priorForTrailing)
-                        if !cleanTrailing.isEmpty && !WhisperEngine.isStandaloneOutroPhrase(cleanTrailing) {
+                        if !cleanTrailing.isEmpty && !WhisperEngine.isPureMusicOrNonSpeech(cleanTrailing) && !WhisperEngine.isStandaloneOutroPhrase(cleanTrailing) {
                             let sessionSegments = LiveStreamingCoordinator.trimLeadingOverlapFromSegments(
                                 segments: segments,
                                 rawPhrase: phrase,
@@ -1359,7 +1359,7 @@ public final class LiveStreamingCoordinator: ObservableObject, @unchecked Sendab
                     }
 
                     let chunkRms = AudioMetering.calculate(chunkSamples).rms
-                    if !rawPhrase.isEmpty && !(chunkRms < 0.003 && WhisperEngine.isStandaloneOutroPhrase(rawPhrase)) {
+                    if !rawPhrase.isEmpty && !WhisperEngine.isPureMusicOrNonSpeech(rawPhrase) && !(chunkRms < 0.003 && WhisperEngine.isStandaloneOutroPhrase(rawPhrase)) {
                         self.stateLock.lock()
                         let stillCurrentGeneration = (self.sessionGeneration == dispatchedGeneration)
                         let prior = self.pendingProvisionalPhrase ?? self.lastCommittedPhrase
@@ -1386,7 +1386,7 @@ public final class LiveStreamingCoordinator: ObservableObject, @unchecked Sendab
                                     self.interimPhrase = ""
                                     self.translatedInterimPhrase = ""
                                 }
-                            } else if !cleanPhrase.isEmpty {
+                            } else if !cleanPhrase.isEmpty && !WhisperEngine.isPureMusicOrNonSpeech(cleanPhrase) {
                                 let isDedupTrimmed = (cleanPhrase != rawPhrase)
                                 var segFlags: [String] = []
                                 var segT0 = chunkStartCs
@@ -1468,7 +1468,7 @@ public final class LiveStreamingCoordinator: ObservableObject, @unchecked Sendab
 
                     let rawPhrase = segments.map { $0.text }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
                     let chunkRms = AudioMetering.calculate(chunkSamples).rms
-                    if !rawPhrase.isEmpty && !(chunkRms < 0.003 && WhisperEngine.isStandaloneOutroPhrase(rawPhrase)) {
+                    if !rawPhrase.isEmpty && !WhisperEngine.isPureMusicOrNonSpeech(rawPhrase) && !(chunkRms < 0.003 && WhisperEngine.isStandaloneOutroPhrase(rawPhrase)) {
  //Re-check the generation *after* the (potentially slow) GPU call: if the
  //session was discarded while this chunk was in flight, sessionGeneration
  //has moved on and this straggler must not resurrect stale UI/transcript
@@ -1503,7 +1503,7 @@ public final class LiveStreamingCoordinator: ObservableObject, @unchecked Sendab
                                     guard let self = self else { return }
                                     self.interimPhrase = ""
                                 }
-                            } else if !cleanPhrase.isEmpty {
+                            } else if !cleanPhrase.isEmpty && !WhisperEngine.isPureMusicOrNonSpeech(cleanPhrase) {
                                 let sessionSegments = LiveStreamingCoordinator.trimLeadingOverlapFromSegments(
                                     segments: segments,
                                     rawPhrase: rawPhrase,
@@ -1597,8 +1597,9 @@ public final class LiveStreamingCoordinator: ObservableObject, @unchecked Sendab
  ///Appends words from an eligible speech phrase to the rolling prompt FIFO,
  ///clamping to the 20-word context boundary.
     private func appendRollingWordsIfEligible(_ phrase: String, canContributeToPrompt: Bool) {
-        guard canContributeToPrompt, !phrase.isEmpty, !Self.isAllCaps(phrase) else { return }
-        let words = phrase.split { $0.isWhitespace }.map(String.init)
+        guard canContributeToPrompt else { return }
+        let words = Self.sanitizePromptWords(from: phrase)
+        guard !words.isEmpty else { return }
         rollingWords.append(contentsOf: words)
         if rollingWords.count > 20 {
             rollingWords.removeFirst(rollingWords.count - 20)
@@ -2280,6 +2281,18 @@ public final class LiveStreamingCoordinator: ObservableObject, @unchecked Sendab
  ///(OpenAI prompting guide), so a shouting chunk must never go back in as context (B8).
     internal static func isAllCaps(_ phrase: String) -> Bool {
         phrase.contains(where: \.isLetter) && !phrase.contains(where: \.isLowercase)
+    }
+
+ ///plumber: strips ellipses ("...", "…") and drops glyph-less tokens before words enter rollingWords,
+ ///preventing Whisper's prompt style-copying from collapsing subsequent chunks into "... ... ...".
+    internal static func sanitizePromptWords(from phrase: String) -> [String] {
+        guard !phrase.isEmpty, !isAllCaps(phrase) else { return [] }
+        return phrase
+            .replacingOccurrences(of: "...", with: " ")
+            .replacingOccurrences(of: "…", with: " ")
+            .split { $0.isWhitespace }
+            .map(String.init)
+            .filter { !WhisperEngine.isPureMusicOrNonSpeech($0) }
     }
 
  ///Detects whether an incoming phrase represents a hallucinated repetition loop of recent prompt context (B8).

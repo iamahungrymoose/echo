@@ -127,7 +127,7 @@ public final class WhisperEngine: WhisperTranscribing {
  ///The language detected during the most recent transcribeSegments call, if multilingual.
     public private(set) var detectedLanguage: String? = nil
 
-    public init(modelPath: String, useGPU: Bool = true, useCoreML: Bool = true) throws {
+    public init(modelPath: String, useGPU: Bool = true, useCoreML: Bool = false) throws {
         self.modelPath = modelPath
         self.useGPU = useGPU
         self.useCoreML = useCoreML
@@ -230,6 +230,13 @@ public final class WhisperEngine: WhisperTranscribing {
             }
             if let segmentCStr = whisper_full_get_segment_text(ctx, i) {
                 let segmentText = String(cString: segmentCStr)
+                // plumber: filter punctuation-only / musical non-speech and ambiguous solitary hums at the shared whisper_full boundary
+                if WhisperEngine.isPureMusicOrNonSpeech(segmentText) {
+                    continue
+                }
+                if WhisperEngine.isSolitaryAcousticArtifact(segmentText) && noSpeechProb > 0.25 {
+                    continue
+                }
                 let t0 = whisper_full_get_segment_t0(ctx, i)
                 let t1 = whisper_full_get_segment_t1(ctx, i)
                 segments.append(TranscriptSegment(text: segmentText, t0: t0, t1: t1, noSpeechProb: noSpeechProb))
