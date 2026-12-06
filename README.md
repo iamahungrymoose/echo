@@ -13,7 +13,7 @@
 
 ---
 
-### [Features](#-key-features) · [Languages & Models](#-supported-languages--models) · [Installation](#-installation) · [Building from Source](#-building-from-source) · [Privacy & Verification](#-privacy--architecture-transparency) · [Technical Details](#-technical-details) · [Under the Hood](#-under-the-hood-how-echo-actually-works) · [Support 🌮](#-support--buy-me-a-taco)
+### [Features](#-key-features) · [Screenshots](#-screenshots) · [Languages & Models](#-supported-languages--models) · [Installation](#-installation) · [Building from Source](#-building-from-source) · [Privacy & Verification](#-privacy--architecture-transparency) · [Technical Details](#-technical-details) · [Under the Hood](#-under-the-hood-how-echo-actually-works) · [Support 🌮](#-support--buy-me-a-taco)
 
 ---
 
@@ -33,6 +33,34 @@
   * **Floating HUD:** Non-activating floating panel (`canBecomeKey = false`) that never steals focus from your active cursor, showing a real-time waveform and live streaming transcript.
   * **5-Tab Preferences & Onboarding:** Guided first-run setup plus `General`, `Voice & Audio`, `System & App`, `Help`, and `About` settings tabs.
 * 🛡️ **Crash-Safe Recording Pipeline:** Captures 16 kHz mono Float32 PCM in RAM with an in-flight emergency recovery buffer (`~/Library/Caches/ProjectEcho/emergency_buffer.pcm`) and optional WAV Audio Vault archiving for Meeting Mode sessions.
+
+---
+
+## 📸 Screenshots
+
+### Menu Bar & Live HUD
+
+| Menu Bar Popover (Idle) | Floating Dictation HUD |
+| :---: | :---: |
+| <img src="docs/images/01-menubar-idle.png" alt="Project Echo Menu Bar Popover" width="320" /> | <img src="docs/images/02-dictation-hud-waveform.png" alt="Project Echo Floating Dictation HUD" width="380" /> |
+| *Quick access to Dictation, Meeting Mode, Live Translation, and settings* | *Non-activating floating panel with real-time audio waveform* |
+
+| Meeting Mode Floating Teleprompter | Meeting Mode Menu Bar |
+| :---: | :---: |
+| <img src="docs/images/03-meeting-mode-hud.png" alt="Project Echo Meeting Mode Floating HUD" width="440" /> | <img src="docs/images/04-menubar-meeting.png" alt="Project Echo Menu Bar in Meeting Mode" width="300" /> |
+| *Live streaming transcript, speaker diarization badge, and Markdown export* | *Live session timer, audio telemetry, and transcript preview* |
+
+### Preferences & First-Run Onboarding
+
+| General & Dual Hotkeys | Voice, Models & Audio Input |
+| :---: | :---: |
+| <img src="docs/images/05-preferences-general.png" alt="Project Echo Preferences - General" width="420" /> | <img src="docs/images/06-preferences-voice-audio.png" alt="Project Echo Preferences - Voice and Audio" width="420" /> |
+| *Configurable safety cutoff and independent primary/secondary hotkeys* | *Local Whisper models, Live Translation, CoreAudio/System Audio, and diarization* |
+
+<p align="center">
+  <img src="docs/images/07-onboarding-welcome.png" alt="Project Echo Onboarding Welcome" width="520" /><br />
+  <em>Guided first-run onboarding for permissions, local model setup, and hotkeys</em>
+</p>
 
 ---
 
@@ -150,6 +178,8 @@ echo/
 ├── README.md                           # Project overview & documentation
 ├── LICENSE                             # MIT License
 ├── THIRD_PARTY_NOTICES.md              # Open-source attributions
+├── docs/
+│   └── images/                         # README UI screenshots
 └── Echo/                               # Main Swift Package
     ├── Package.swift                   # SPM manifest (macOS 15+, Swift 6, Metal)
     ├── Info.plist                      # App bundle metadata & permission strings
