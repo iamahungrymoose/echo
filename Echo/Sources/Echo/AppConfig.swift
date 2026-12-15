@@ -63,6 +63,8 @@ public struct AppConfig: Codable, Sendable {
     public var translationTargetLanguage: String
  ///Audio input mode:.microphone (default) or.systemAudio loopback via a Core Audio process tap (Milestone 6.2, R6).
     public var audioInputMode: AudioInputMode
+ ///When true and audioInputMode == .systemAudio, Meeting Mode also captures the selected microphone as a separate "You" track.
+    public var includeMicrophoneInSystemAudio: Bool
  ///Neural Engine (Core ML) encoder offload preference.
     public var neuralEngineEncoder: NeuralEnginePreference
  ///Whether speaker diarization (NVIDIA Nemotron 3) is enabled by default for recordings (Milestone 12).
@@ -85,7 +87,7 @@ public struct AppConfig: Codable, Sendable {
     }
 
  //MARK: - Version & Build Identity
-    public static let appVersion = "1.0.1"
+    public static let appVersion = "1.0.2"
     public static var fullVersionString: String {
         "Version \(appVersion)"
     }
@@ -119,6 +121,7 @@ public struct AppConfig: Codable, Sendable {
         translationEnabled: false,
         translationTargetLanguage: "en",
         audioInputMode: .microphone,
+        includeMicrophoneInSystemAudio: false,
         neuralEngineEncoder: .off,
         speakerDiarizationDefault: false
     )
@@ -145,6 +148,7 @@ public struct AppConfig: Codable, Sendable {
         translationEnabled: Bool = false,
         translationTargetLanguage: String = "en",
         audioInputMode: AudioInputMode = .microphone,
+        includeMicrophoneInSystemAudio: Bool = false,
         neuralEngineEncoder: NeuralEnginePreference = .off,
         speakerDiarizationDefault: Bool = false,
         secondaryAction: HotkeyAction = .meetingMode
@@ -171,6 +175,7 @@ public struct AppConfig: Codable, Sendable {
         self.translationEnabled = translationEnabled
         self.translationTargetLanguage = translationTargetLanguage
         self.audioInputMode = audioInputMode
+        self.includeMicrophoneInSystemAudio = includeMicrophoneInSystemAudio
         self.neuralEngineEncoder = neuralEngineEncoder
         self.speakerDiarizationDefault = speakerDiarizationDefault
         self.secondaryAction = secondaryAction
@@ -218,7 +223,7 @@ public struct AppConfig: Codable, Sendable {
         case archiveAudioRecordings, audioArchiveFormat
         case liveStreamingEnabledByDefault
         case translationEnabled, translationTargetLanguage
-        case audioInputMode
+        case audioInputMode, includeMicrophoneInSystemAudio
         case neuralEngineEncoder
         case speakerDiarizationDefault
         case secondaryAction
@@ -253,6 +258,7 @@ public struct AppConfig: Codable, Sendable {
         translationEnabled = try container.decodeIfPresent(Bool.self, forKey: .translationEnabled) ?? d.translationEnabled
         translationTargetLanguage = try container.decodeIfPresent(String.self, forKey: .translationTargetLanguage) ?? d.translationTargetLanguage
         audioInputMode = try container.decodeIfPresent(AudioInputMode.self, forKey: .audioInputMode) ?? d.audioInputMode
+        includeMicrophoneInSystemAudio = try container.decodeIfPresent(Bool.self, forKey: .includeMicrophoneInSystemAudio) ?? d.includeMicrophoneInSystemAudio
         neuralEngineEncoder = try container.decodeIfPresent(NeuralEnginePreference.self, forKey: .neuralEngineEncoder) ?? d.neuralEngineEncoder
         speakerDiarizationDefault = try container.decodeIfPresent(Bool.self, forKey: .speakerDiarizationDefault) ?? d.speakerDiarizationDefault
         secondaryAction = try container.decodeIfPresent(HotkeyAction.self, forKey: .secondaryAction) ?? .inboxNote // legacy configs without secondaryAction default to inbox-note
@@ -356,6 +362,7 @@ public struct AppConfig: Codable, Sendable {
         switch profile {
         case .everydayDictation:
             audioInputMode = .microphone
+            includeMicrophoneInSystemAudio = false
             translationEnabled = false
             archiveAudioRecordings = false
             maxRecordSeconds = 300.0
@@ -363,6 +370,7 @@ public struct AppConfig: Codable, Sendable {
             speakerDiarizationDefault = false
         case .lawyer:
             audioInputMode = .microphone
+            includeMicrophoneInSystemAudio = false
             archiveAudioRecordings = true
             audioArchiveFormat = "wav"
             inboxDumpPath = "~/Documents/Echo"
@@ -371,6 +379,7 @@ public struct AppConfig: Codable, Sendable {
             speakerDiarizationDefault = true
         case .videoTranslator:
             audioInputMode = .systemAudio
+            includeMicrophoneInSystemAudio = false
             translationEnabled = true
             translationTargetLanguage = "en"
             archiveAudioRecordings = false

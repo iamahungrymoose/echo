@@ -117,6 +117,13 @@ public final class AudioRingBuffer: @unchecked Sendable {
         return _totalSamplesDropped
     }
 
+ ///Total number of samples ingested across the buffer's lifetime (or since last counter reset).
+    public var totalSamplesIngested: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _totalSamplesDropped + Int64(samples.count)
+    }
+
  ///Resets the total dropped samples counter to 0 (typically at the start of a new session).
     public func resetDroppedSampleCounter() {
         lock.lock()

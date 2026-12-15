@@ -234,26 +234,7 @@ public struct VoiceAudioPane: View {
                     .frame(width: 180)
                 }
                 
-                if appState.config.audioInputMode == .microphone {
-                    preferenceRowDivider
-                    preferenceSettingRow(
-                        title: "Active Input Device",
-                        subtitle: "Select the audio hardware device for recording"
-                    ) {
-                        EchoDropdownPicker(
-                            options: appState.availableDevices.isEmpty ? ["Default Microphone"] : appState.availableDevices.map { dev in
-                                dev.isDefault ? "\(dev.name) (Default)" : dev.name
-                            },
-                            selectedIndex: appState.availableDevices.firstIndex(where: { $0.id == appState.selectedDeviceID }) ?? 0,
-                            onChange: { index in
-                                guard index >= 0 && index < appState.availableDevices.count else { return }
-                                let dev = appState.availableDevices[index]
-                                appState.selectMicrophone(id: dev.id)
-                            }
-                        )
-                        .frame(width: 220)
-                    }
-                } else {
+                if appState.config.audioInputMode == .systemAudio {
                     preferenceRowDivider
                     preferenceSettingRow(
                         title: "System Audio Capture",
@@ -270,6 +251,65 @@ public struct VoiceAudioPane: View {
                         .padding(.vertical, 5)
                         .background(EchoTheme.green.opacity(0.12))
                         .cornerRadius(6)
+                    }
+
+                    preferenceRowDivider
+                    preferenceSettingRow(
+                        title: "Include Microphone",
+                        subtitle: "Also record your selected microphone as 'You' in Meeting Mode (takes effect on next session). Use headphones so speaker audio does not bleed into your mic; nearby room voices on the mic will also appear as 'You'."
+                    ) {
+                        EchoSwitch(isOn: Binding(
+                            get: { appState.config.includeMicrophoneInSystemAudio },
+                            set: { appState.setIncludeMicrophoneInSystemAudio($0) }
+                        ), accessibilityLabel: "Include Microphone")
+                    }
+                }
+
+                if appState.config.audioInputMode == .microphone || appState.config.includeMicrophoneInSystemAudio {
+                    preferenceRowDivider
+                    VStack(alignment: .leading, spacing: 6) {
+                        preferenceSettingRow(
+                            title: "Active Input Device",
+                            subtitle: "Select the audio hardware device for recording"
+                        ) {
+                            EchoDropdownPicker(
+                                options: appState.availableDevices.isEmpty ? ["Default Microphone"] : appState.availableDevices.map { dev in
+                                    dev.isDefault ? "\(dev.name) (Default)" : dev.name
+                                },
+                                selectedIndex: appState.availableDevices.firstIndex(where: { $0.id == appState.selectedDeviceID }) ?? 0,
+                                onChange: { index in
+                                    guard index >= 0 && index < appState.availableDevices.count else { return }
+                                    let dev = appState.availableDevices[index]
+                                    appState.selectMicrophone(id: dev.id)
+                                }
+                            )
+                            .frame(width: 220)
+                        }
+
+                        if appState.isLiveStreaming || appState.isStartingLive || appState.isFinalizingLive {
+                            Text("Device and Include Microphone changes apply on next session")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(EchoTheme.onWhiteSecondary)
+                                .padding(.horizontal, 14)
+                                .padding(.bottom, 6)
+                        }
+
+                        if appState.config.audioInputMode == .systemAudio
+                            && appState.config.includeMicrophoneInSystemAudio
+                            && AudioCapture.isBluetoothInputDevice(uid: appState.config.selectedMicDeviceID) {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "info.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(EchoTheme.blue)
+                                    .padding(.top, 1)
+                                Text("Tip: Using an AirPods/Bluetooth mic switches macOS output to call-quality audio (HFP), which can lower remote transcription accuracy. Selecting MacBook Microphone while wearing AirPods for listening keeps full-quality stereo output.")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(EchoTheme.onWhiteSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 10)
+                        }
                     }
                 }
             }

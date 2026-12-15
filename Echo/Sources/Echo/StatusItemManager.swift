@@ -337,7 +337,7 @@ public final class StatusItemManager: NSObject {
         guard let button = statusItem?.button else { return }
         let menu = NSMenu()
         
-        menu.addItem(NSMenuItem(title: "Project Echo", action: nil, keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Echo", action: nil, keyEquivalent: ""))
         menu.addItem(NSMenuItem.separator())
         
         switch appState.currentState {

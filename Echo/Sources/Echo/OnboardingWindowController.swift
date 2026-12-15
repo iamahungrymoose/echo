@@ -49,7 +49,7 @@ public final class OnboardingWindowController: NSWindowController, NSWindowDeleg
             defer: false
         )
         
-        window.title = "Welcome to Project Echo"
+        window.title = "Welcome to Echo"
         window.isMovableByWindowBackground = false
         window.isReleasedWhenClosed = false
         window.center()

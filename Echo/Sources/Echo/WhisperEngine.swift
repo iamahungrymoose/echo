@@ -32,7 +32,8 @@ public protocol WhisperTranscribing: AnyObject {
     var detectedLanguage: String? { get }
     func transcribeSegments(samples: [Float], initialPrompt: String?, language: String) throws -> [TranscriptSegment]
     func transcribeSegments(samples: [Float], initialPrompt: String?, language: String, translate: Bool) throws -> [TranscriptSegment]
-    func transcribeDualPass(samples: [Float], initialPrompt: String?, language: String) throws -> (original: String, translated: String, detectedLanguage: String?)
+    func transcribeDualPass(samples: [Float], initialPrompt: String?, language: String) throws -> (original: String, translated: String, detectedLanguage: String?, noSpeechProb: Float?)
+    func freeContext()
 }
 
 //NOTE: the two `transcribeSegments` defaults below each call the
@@ -46,6 +47,7 @@ extension WhisperTranscribing {
     public var isMultilingual: Bool { true }
     public var supportsTranslation: Bool { isMultilingual }
     public var detectedLanguage: String? { nil }
+    public func freeContext() {}
 
     public func transcribeSegments(samples: [Float], initialPrompt: String?, language: String) throws -> [TranscriptSegment] {
         try transcribeSegments(samples: samples, initialPrompt: initialPrompt, language: language, translate: false)
@@ -59,12 +61,14 @@ extension WhisperTranscribing {
         samples: [Float],
         initialPrompt: String?,
         language: String
-    ) throws -> (original: String, translated: String, detectedLanguage: String?) {
+    ) throws -> (original: String, translated: String, detectedLanguage: String?, noSpeechProb: Float?) {
         let origSegments = try transcribeSegments(samples: samples, initialPrompt: initialPrompt, language: language, translate: false)
         let transSegments = try transcribeSegments(samples: samples, initialPrompt: nil, language: language, translate: true)
         let origText = origSegments.map { $0.text }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
         let transText = transSegments.map { $0.text }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
-        return (origText, transText, detectedLanguage)
+        let probs = origSegments.compactMap(\.noSpeechProb)
+        let avgNoSpeech: Float? = probs.isEmpty ? nil : (probs.reduce(0, +) / Float(probs.count))
+        return (origText, transText, detectedLanguage, avgNoSpeech)
     }
 }
 
@@ -256,12 +260,12 @@ public final class WhisperEngine: WhisperTranscribing {
         samples: [Float],
         initialPrompt: String? = nil,
         language: String = "auto"
-    ) throws -> (original: String, translated: String, detectedLanguage: String?) {
+    ) throws -> (original: String, translated: String, detectedLanguage: String?, noSpeechProb: Float?) {
         guard let ctx = context else {
             throw WhisperError.contextInitializationFailed
         }
         guard samples.count >= 1600 else {
-            return ("", "", nil)
+            return ("", "", nil, nil)
         }
 
  //Fast acoustic energy rejection: if the chunk RMS is below the digital noise
@@ -271,7 +275,7 @@ public final class WhisperEngine: WhisperTranscribing {
  //and SystemAudioCapture.
         let rms = AudioMetering.calculate(samples).rms
         if rms < 0.0008 {
-            return ("", "", nil)
+            return ("", "", nil, nil)
         }
 
         let multilingual = isMultilingual
@@ -329,18 +333,20 @@ public final class WhisperEngine: WhisperTranscribing {
             origPrefix += [whisper_token_lang(ctx, langID), whisper_token_transcribe(ctx)]
         }
         origPrefix += [whisper_token_not(ctx)]
-        let originalText = decodeGreedy(ctx: ctx, prefixTokens: origPrefix, nThreads: nThreads)
+        let pass1 = decodeGreedy(ctx: ctx, prefixTokens: origPrefix, nThreads: nThreads)
+        let originalText = pass1.text
+        let pass1NoSpeechProb = pass1.noSpeechProb
 
  //If Pass 1 produced no speech (silence or non-speech audio), skip Pass 2 entirely.
         if originalText.isEmpty {
-            return ("", "", detectedCode)
+            return ("", "", detectedCode, pass1NoSpeechProb)
         }
 
  //4. Decode Pass 2 (Translated to English) - reusing same encoder state.
  //Guardrail: skip Pass 2 on English-only models and transcription-only models
  //(Turbo, Kotoba) which do not support translation to English.
         guard multilingual && supportsTranslation else {
-            return (originalText, "", detectedCode)
+            return (originalText, "", detectedCode, pass1NoSpeechProb)
         }
 
         let transPrefix: [whisper_token] = [
@@ -349,10 +355,10 @@ public final class WhisperEngine: WhisperTranscribing {
             whisper_token_translate(ctx),
             whisper_token_not(ctx)
         ]
-        let rawTranslated = decodeGreedy(ctx: ctx, prefixTokens: transPrefix, nThreads: nThreads)
+        let rawTranslated = decodeGreedy(ctx: ctx, prefixTokens: transPrefix, nThreads: nThreads).text
         let translatedText = WhisperEngine.isHallucinatedOutroPhrase(rawTranslated, originalSourceText: originalText) ? "" : rawTranslated
 
-        return (originalText, translatedText, detectedCode)
+        return (originalText, translatedText, detectedCode, pass1NoSpeechProb)
     }
 
  //plumber: calculates no_speech probability over raw logits on step 0, breaks multi-token repetition loops, and rejects musical artifacts
@@ -361,7 +367,7 @@ public final class WhisperEngine: WhisperTranscribing {
         prefixTokens: [whisper_token],
         nThreads: Int32,
         maxTokens: Int = 128
-    ) -> String {
+    ) -> (text: String, noSpeechProb: Float) {
         var nPast: Int32 = 0
         var currentTokens = prefixTokens
         var outputTokens: [whisper_token] = []
@@ -404,7 +410,7 @@ public final class WhisperEngine: WhisperTranscribing {
 
  //If non-speech probability is high (>0.70), immediately reject the chunk.
                 if noSpeechProb > 0.70 {
-                    return ""
+                    return ("", noSpeechProb)
                 }
             }
 
@@ -426,7 +432,7 @@ public final class WhisperEngine: WhisperTranscribing {
 
  //Step 0 check: if non-speech probability is moderate and top text token has low confidence, reject immediately
             if step == 0 && noSpeechProb > 0.50 && tokenLogprob < -1.0 {
-                return ""
+                return ("", noSpeechProb)
             }
 
             tokenLogprobs.append(tokenLogprob)
@@ -438,7 +444,7 @@ public final class WhisperEngine: WhisperTranscribing {
                 didBreakRepetitionLoop = true
  //If this is a runaway repetition sink on low-confidence audio, terminate immediately
                 if outputTokens.count <= loopInfo.cycleLength * 3 && noSpeechProb > 0.35 {
-                    return ""
+                    return ("", noSpeechProb)
                 }
  //Strip trailing repeated cycle so valid preceding speech is not polluted
                 outputTokens.removeLast(loopInfo.cycleLength)
@@ -448,18 +454,18 @@ public final class WhisperEngine: WhisperTranscribing {
             currentTokens = [bestToken]
         }
 
-        guard !outputTokens.isEmpty else { return "" }
+        guard !outputTokens.isEmpty else { return ("", noSpeechProb) }
 
  //Standard OpenAI Whisper threshold: if no_speech_prob > 0.50 AND average logprob < -1.0,
  //classify the entire segment as non-speech.
         let avgLogprob = tokenLogprobs.reduce(0, +) / Float(max(1, tokenLogprobs.count))
         if noSpeechProb > 0.50 && avgLogprob < -1.0 {
-            return ""
+            return ("", noSpeechProb)
         }
 
  //If decoding broke due to a repetition loop and the sequence has low confidence, discard
         if didBreakRepetitionLoop && (noSpeechProb > 0.40 || avgLogprob < -0.80) {
-            return ""
+            return ("", noSpeechProb)
         }
 
         var rawBytes: [UInt8] = []
@@ -475,15 +481,15 @@ public final class WhisperEngine: WhisperTranscribing {
 
  //Strip pure musical notes, wave dashes, and subtitle cue hallucinations (e.g. "♪〜 ♪〜", "[Music]")
         if WhisperEngine.isPureMusicOrNonSpeech(result) {
-            return ""
+            return ("", noSpeechProb)
         }
 
  //Strip solitary acoustic artifacts (e.g. solitary "ん", "ー", "っ", or ellipses) on ambiguous audio
         if WhisperEngine.isSolitaryAcousticArtifact(result) && noSpeechProb > 0.25 {
-            return ""
+            return ("", noSpeechProb)
         }
 
-        return result
+        return (result, noSpeechProb)
     }
 
  ///Detects repeating phrase cycles from 1 to 8 tokens long.

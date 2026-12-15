@@ -189,7 +189,7 @@ public struct OnboardingView: View {
             }
             
             VStack(spacing: 6) {
-                Text("Welcome to Project Echo")
+                Text("Welcome to Echo")
                     .font(.system(size: 20, weight: .bold))
                     .foregroundColor(EchoTheme.onSlate)
                 

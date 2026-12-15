@@ -3,6 +3,7 @@ import CoreAudio
 import AudioToolbox
 import AVFoundation
 import Darwin
+import Synchronization
 
 public enum AudioCaptureProcessTapError: LocalizedError, Equatable {
     case processTranslationFailed(OSStatus)
@@ -44,9 +45,14 @@ public enum AudioCaptureProcessTapError: LocalizedError, Equatable {
 
 public typealias SystemAudioCaptureError = AudioCaptureProcessTapError
 
-///Thread-safe single-shot completion gate for asynchronous process tap start.
-///Single-shot gate that prevents races between setup,
-///watchdog timeout, and early cancellation.
+/// Validated Core Audio tap stream format properties read directly from ASBD.
+internal struct ValidatedTapFormat: Equatable, Sendable {
+    let sampleRate: Double
+    let channelCount: Int
+    let isNonInterleaved: Bool
+}
+
+/// Thread-safe single-shot completion gate for asynchronous process tap start.
 private final class ProcessTapStartCompletionGate: @unchecked Sendable {
     private let lock = NSLock()
     private var fired = false
@@ -74,17 +80,18 @@ private final class ProcessTapStartCompletionGate: @unchecked Sendable {
     }
 }
 
-//MARK: - Lock-Free Driver Ingress Ring Buffer
+// MARK: - Lock-Free Driver Ingress Ring Buffer
 
-///Dedicated Single-Producer Single-Consumer (SPSC) circular buffer for Core Audio IOProc thread hand-off.
-///Guarantees zero heap allocation, zero lock-taking, and zero Obj-C runtime messaging on the real-time render thread.
+/// Dedicated Single-Producer Single-Consumer (SPSC) circular buffer for Core Audio IOProc thread hand-off.
+/// Always stores 1-channel mono Float32 PCM at the tap's hardware sample rate.
+/// Guarantees zero heap allocation, zero lock-taking, and release/acquire atomic head synchronization.
 private final class TapIngressRingBuffer: @unchecked Sendable {
     private let capacity: Int
     private let mask: Int
     private let storage: UnsafeMutablePointer<Float>
-    private var writeHead: Int = 0
-    private var readHead: Int = 0
-    private var droppedBuffers: Int = 0
+    private let writeHead = Atomic<Int>(0)
+    private let readHead = Atomic<Int>(0)
+    private let droppedBuffers = Atomic<Int>(0)
 
     init(capacity: Int = 131_072) {
         precondition((capacity & (capacity - 1)) == 0, "Capacity must be a power of two")
@@ -98,51 +105,44 @@ private final class TapIngressRingBuffer: @unchecked Sendable {
         storage.deallocate()
     }
 
- ///Returns and resets the count of dropped incoming buffers due to ring buffer overflow.
-    func readAndResetOverflowCount() -> Int {
-        let count = droppedBuffers
-        if count > 0 {
-            droppedBuffers = 0
-        }
-        return count
+    func recordDroppedBuffer() {
+        _ = droppedBuffers.wrappingAdd(1, ordering: .relaxed)
     }
 
- ///Real-time safe write directly from raw PCM pointer. No locks, no heap allocations.
+    /// Returns and resets the count of dropped incoming buffers.
+    func readAndResetOverflowCount() -> Int {
+        droppedBuffers.exchange(0, ordering: .relaxed)
+    }
+
+    /// Real-time safe write directly from raw mono PCM pointer. No locks, no heap allocations.
     @discardableResult
     func write(from pointer: UnsafePointer<Float>, count: Int) -> Bool {
-        let currentRead = readHead
-        let currentWrite = writeHead
+        let currentRead = readHead.load(ordering: .acquiring)
+        let currentWrite = writeHead.load(ordering: .relaxed)
         let available = capacity - (currentWrite - currentRead)
         guard count <= available else {
- //Buffer overflow: drop frames to preserve real-time safety and increment drop counter
-            droppedBuffers += 1
-            OSMemoryBarrier()
+            _ = droppedBuffers.wrappingAdd(1, ordering: .relaxed)
             return false
         }
 
         let writeIdx = currentWrite & mask
         let firstChunk = min(count, capacity - writeIdx)
-        (storage + writeIdx).initialize(from: pointer, count: firstChunk)
+        (storage + writeIdx).update(from: pointer, count: firstChunk)
 
         let remainder = count - firstChunk
         if remainder > 0 {
-            storage.initialize(from: pointer + firstChunk, count: remainder)
+            storage.update(from: pointer + firstChunk, count: remainder)
         }
 
-        OSMemoryBarrier()
-        writeHead = currentWrite + count
+        writeHead.store(currentWrite + count, ordering: .releasing)
         return true
     }
 
- ///Drains available samples into target destination buffer on the consumer queue.
-    func readAvailable(into destination: inout [Float], channelCount: Int) -> Int {
-        let currentWrite = writeHead
-        let currentRead = readHead
-        let rawAvailable = currentWrite - currentRead
-        guard rawAvailable > 0 else { return 0 }
-
- //Align available samples to whole audio frames
-        let usableCount = (rawAvailable / channelCount) * channelCount
+    /// Drains available mono samples into target destination buffer on the consumer queue.
+    func readAvailable(into destination: inout [Float]) -> Int {
+        let currentWrite = writeHead.load(ordering: .acquiring)
+        let currentRead = readHead.load(ordering: .relaxed)
+        let usableCount = currentWrite - currentRead
         guard usableCount > 0 else { return 0 }
 
         if destination.count < usableCount {
@@ -153,74 +153,110 @@ private final class TapIngressRingBuffer: @unchecked Sendable {
         let firstChunk = min(usableCount, capacity - readIdx)
         destination.withUnsafeMutableBufferPointer { destPtr in
             guard let baseAddress = destPtr.baseAddress else { return }
-            baseAddress.initialize(from: storage + readIdx, count: firstChunk)
+            baseAddress.update(from: storage + readIdx, count: firstChunk)
             let remainder = usableCount - firstChunk
             if remainder > 0 {
-                (baseAddress + firstChunk).initialize(from: storage, count: remainder)
+                (baseAddress + firstChunk).update(from: storage, count: remainder)
             }
         }
 
-        OSMemoryBarrier()
-        readHead = currentRead + usableCount
+        readHead.store(currentRead + usableCount, ordering: .releasing)
         return usableCount
     }
 
+    /// Must only be called when the IOProc producer is guaranteed stopped.
     func reset() {
-        writeHead = 0
-        readHead = 0
-        droppedBuffers = 0
+        writeHead.store(0, ordering: .relaxed)
+        readHead.store(0, ordering: .relaxed)
+        droppedBuffers.store(0, ordering: .relaxed)
     }
 }
 
-
-///Native driverless system audio capture using modern macOS Core Audio Process Taps (CATapDescription).
-///Needs no Screen Recording permission (only NSAudioCaptureUsageDescription).
+/// Native driverless system audio capture using macOS Core Audio Process Taps (CATapDescription).
+/// Needs no Screen Recording permission (only NSAudioCaptureUsageDescription).
 ///
-///Features:
-///- Captures system-wide output audio while explicitly excluding Echo's own process (zero feedback/cue bleed).
-///- Encases the tap inside a private Core Audio aggregate device.
-///- Performs real-time sample extraction (<10ms latency) and resampling to 16,000 Hz mono Float32.
-///- Fail-closed 5s silence watchdog surfaces permission denial without silent failure.
-///- Strict reverse-order teardown (IOProc -> Aggregate Device -> Process Tap) guarantees zero object leaks.
+/// Features:
+/// - Tap-only private Core Audio aggregate device (avoids forcing output isRunningSomewhere = true on idle
+///   and avoids stream-index collisions on bidirectional Bluetooth headsets like AirPods).
+/// - Strict real-time safe downmix + lock-free SPSC atomic ring buffer hand-off.
+/// - Continuous AVAudioConverter resampling (.noDataNow) to 16,000 Hz mono Float32.
+/// - Serialized captureQueue lifecycle with generation tokens and strict HAL teardown ordering.
+/// - Format / route-change listener with 500 ms debounce and sticky hasEverReceivedAudio watchdog guard.
 public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecked Sendable {
+    private static let captureQueueKey = DispatchSpecificKey<UInt8>()
+    private static let minimumScratchFrames = 8192
+
     private let targetFormat: AVAudioFormat
     private let captureQueue = DispatchQueue(label: "com.projectecho.Echo.AudioCaptureProcessTapQueue", qos: .userInitiated)
     private let stateLock = NSLock()
     private let converterLock = NSLock()
 
- //Core Audio resource tracking
+    // Core Audio resource tracking (mutated only on captureQueue)
     private var activeTapID: AudioObjectID = 0
     private var activeAggregateDeviceID: AudioDeviceID = 0
     private var activeIOProcID: AudioDeviceIOProcID?
     private var isStreamingActive: Bool = false
     private var isDeviceStarted: Bool = false
 
- //S2: Real-time driver ingress buffer and signal source
+    // Property listener blocks (installed/removed on captureQueue)
+    private var tapFormatListenerBlock: AudioObjectPropertyListenerBlock?
+    private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var listenerTapID: AudioObjectID = 0
+
+    // Real-time driver ingress buffer, scratch buffer, and signal source
     private let ingressBuffer = TapIngressRingBuffer(capacity: 131_072)
     private var ingressSignalSource: DispatchSourceUserDataAdd?
-    private var isStreamingActiveFlag: Int32 = 0
+    private let isStreamingActiveFlag = Atomic<UInt8>(0)
+    private let tapGeneration = Atomic<UInt64>(0)
+    private var rtMonoScratchBuffer: UnsafeMutableBufferPointer<Float>
     private var ingressDrainBuffer: [Float] = [Float](repeating: 0.0, count: 8192)
-    private var stagingMonoBuffer: [Float] = [Float](repeating: 0.0, count: 4096)
 
- //Format & Resampling
-    private var tapFormat: AVAudioFormat?
+    // Real-time lock-free telemetry counters
+    private let rawIOProcCallbacks = Atomic<Int>(0)
+    private let rawIOProcFrames = Atomic<Int>(0)
+    private let rawNonZeroBuffers = Atomic<Int>(0)
+
+    // Validated tap format (immutable while IOProc is running)
+    private var tapSampleRate: Double = 48000.0
+    private var tapChannelCount: Int = 2
+    private var tapIsNonInterleaved: Bool = false
+
+    // Resampling state
     private var converter: AVAudioConverter?
     private var lastInputFormat: AVAudioFormat?
 
- //Watchdog and silence monitoring
+    // Watchdog, route debounce, and silence monitoring
     private var pendingStartGate: ProcessTapStartCompletionGate?
+    private var watchdogWorkItem: DispatchWorkItem?
+    private var routeDebounceWorkItem: DispatchWorkItem?
     private var nonSilentFrameCount: Int = 0
     private var silenceWatchdogFired: Bool = false
-    private var ioProcCallbackCount: Int = 0
+    private var hasEverReceivedAudio: Bool = false
+    private var drainCallbackCount: Int = 0
     private var lastPeakAmplitude: Float = 0.0
 
- ///Injected query for output device running state (defaults to reading Core Audio).
+    /// Injected query for output device running state (defaults to reading Core Audio).
     internal var isOutputRunning: () -> Bool = {
         guard let defaultOutputID = AudioCaptureProcessTap.getDefaultOutputDeviceID() else {
             return true // fail-closed if no default output device
         }
         return AudioCaptureProcessTap.isDeviceRunningSomewhere(deviceID: defaultOutputID)
     }
+
+    /// Injected query for default output device UID (used for diagnostics; overrideable in hermetic tests).
+    internal var defaultOutputUIDProvider: () -> String? = {
+        guard let defaultOutputID = AudioCaptureProcessTap.getDefaultOutputDeviceID() else {
+            return nil
+        }
+        return AudioCaptureProcessTap.getDeviceUID(for: defaultOutputID)
+    }
+
+    /// Optional hermetic test seams to bypass real Core Audio HAL setup/teardown.
+    internal var setupTapOverride: (() -> Result<Void, Error>)?
+    internal var teardownTapOverride: (() -> Void)?
+
+    internal var silenceWatchdogTimeout: TimeInterval = 5.0
+    internal var routeChangeDebounceInterval: TimeInterval = 0.5
 
     public let mode: AudioInputMode = .systemAudio
 
@@ -292,10 +328,178 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
             fatalError("Failed to initialize target 16kHz mono Float32 audio format")
         }
         self.targetFormat = format
+        let scratchPtr = UnsafeMutablePointer<Float>.allocate(capacity: Self.minimumScratchFrames)
+        scratchPtr.initialize(repeating: 0.0, count: Self.minimumScratchFrames)
+        self.rtMonoScratchBuffer = UnsafeMutableBufferPointer(start: scratchPtr, count: Self.minimumScratchFrames)
         super.init()
+        captureQueue.setSpecific(key: Self.captureQueueKey, value: 1)
     }
 
- //MARK: - Lifecycle (AudioInputSource)
+    deinit {
+        stopStreaming()
+        rtMonoScratchBuffer.baseAddress?.deallocate()
+    }
+
+    private func runOnCaptureQueueSync(_ body: () -> Void) {
+        if DispatchQueue.getSpecific(key: Self.captureQueueKey) != nil {
+            body()
+        } else {
+            captureQueue.sync(execute: body)
+        }
+    }
+
+    private func deliverErrorAsync(_ error: Error) {
+        stateLock.lock()
+        let errCallback = _onError
+        stateLock.unlock()
+        guard let errCallback = errCallback else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            errCallback(error)
+        }
+    }
+
+    // MARK: - Pure Validation & Downmix Helpers
+
+    /// Validates that a Core Audio ASBD is native-endian packed Linear PCM Float32 with valid frame stride.
+    internal static func validateTapASBD(_ asbd: AudioStreamBasicDescription) -> Result<ValidatedTapFormat, AudioCaptureProcessTapError> {
+        guard asbd.mFormatID == kAudioFormatLinearPCM else {
+            return .failure(.streamInitFailed("Unsupported tap formatID \(asbd.mFormatID) (expected Linear PCM)."))
+        }
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
+        let isPacked = (asbd.mFormatFlags & kAudioFormatFlagIsPacked) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+
+        guard isFloat else {
+            return .failure(.streamInitFailed("Unsupported tap format: not Float32 (flags: \(asbd.mFormatFlags))."))
+        }
+        guard !isBigEndian else {
+            return .failure(.streamInitFailed("Unsupported tap format: big-endian PCM is not supported."))
+        }
+        guard isPacked else {
+            return .failure(.streamInitFailed("Unsupported tap format: non-packed PCM is not supported."))
+        }
+        guard asbd.mBitsPerChannel == 32 else {
+            return .failure(.streamInitFailed("Unsupported tap bitsPerChannel \(asbd.mBitsPerChannel) (expected 32)."))
+        }
+        guard asbd.mSampleRate > 0 else {
+            return .failure(.streamInitFailed("Invalid tap sample rate \(asbd.mSampleRate)."))
+        }
+        guard asbd.mChannelsPerFrame > 0 else {
+            return .failure(.streamInitFailed("Invalid tap channel count \(asbd.mChannelsPerFrame)."))
+        }
+
+        let expectedBytesPerFrame: UInt32 = isNonInterleaved ? 4 : (4 * asbd.mChannelsPerFrame)
+        guard asbd.mBytesPerFrame == expectedBytesPerFrame, asbd.mBytesPerPacket == expectedBytesPerFrame else {
+            return .failure(.streamInitFailed("Unexpected tap stride (bytesPerFrame: \(asbd.mBytesPerFrame), bytesPerPacket: \(asbd.mBytesPerPacket), expected: \(expectedBytesPerFrame))."))
+        }
+
+        return .success(ValidatedTapFormat(
+            sampleRate: asbd.mSampleRate,
+            channelCount: Int(asbd.mChannelsPerFrame),
+            isNonInterleaved: isNonInterleaved
+        ))
+    }
+
+    /// Zero-allocation, real-time safe downmix from an AudioBufferList to mono Float32.
+    /// Returns the number of mono frames written, or `nil` if the buffer list is incompatible or oversized.
+    internal static func downmixToMono(
+        bufferList: UnsafeMutableAudioBufferListPointer,
+        expectedChannelCount: Int,
+        isNonInterleaved: Bool,
+        destination: UnsafeMutableBufferPointer<Float>
+    ) -> Int? {
+        guard expectedChannelCount > 0, bufferList.count > 0, destination.count > 0 else {
+            return nil
+        }
+
+        let floatSize = MemoryLayout<Float>.size
+
+        if !isNonInterleaved {
+            let buffer = bufferList[0]
+            guard let rawPtr = buffer.mData,
+                  buffer.mDataByteSize > 0,
+                  Int(buffer.mDataByteSize) % floatSize == 0,
+                  Int(buffer.mNumberChannels) == expectedChannelCount else {
+                return nil
+            }
+            let totalFloats = Int(buffer.mDataByteSize) / floatSize
+            guard totalFloats % expectedChannelCount == 0 else { return nil }
+            let frameCount = totalFloats / expectedChannelCount
+            guard frameCount > 0, frameCount <= destination.count else { return nil }
+
+            let src = rawPtr.assumingMemoryBound(to: Float.self)
+            if expectedChannelCount == 1 {
+                for i in 0..<frameCount {
+                    destination[i] = src[i]
+                }
+            } else if expectedChannelCount == 2 {
+                for i in 0..<frameCount {
+                    destination[i] = (src[i * 2] + src[i * 2 + 1]) * 0.5
+                }
+            } else {
+                let scale = 1.0 / Float(expectedChannelCount)
+                for i in 0..<frameCount {
+                    var sum: Float = 0.0
+                    let base = i * expectedChannelCount
+                    for ch in 0..<expectedChannelCount {
+                        sum += src[base + ch]
+                    }
+                    destination[i] = sum * scale
+                }
+            }
+            return frameCount
+        } else {
+            guard bufferList.count >= expectedChannelCount else { return nil }
+
+            var frameCount = Int.max
+            for ch in 0..<expectedChannelCount {
+                let buffer = bufferList[ch]
+                guard buffer.mData != nil,
+                      buffer.mDataByteSize > 0,
+                      Int(buffer.mDataByteSize) % floatSize == 0,
+                      Int(buffer.mNumberChannels) == 1 else {
+                    return nil
+                }
+                let chFrames = Int(buffer.mDataByteSize) / floatSize
+                if chFrames < frameCount {
+                    frameCount = chFrames
+                }
+            }
+
+            guard frameCount > 0, frameCount <= destination.count else { return nil }
+
+            if expectedChannelCount == 1 {
+                guard let rawPtr = bufferList[0].mData else { return nil }
+                let src = rawPtr.assumingMemoryBound(to: Float.self)
+                for i in 0..<frameCount {
+                    destination[i] = src[i]
+                }
+            } else if expectedChannelCount == 2 {
+                guard let leftRaw = bufferList[0].mData, let rightRaw = bufferList[1].mData else { return nil }
+                let left = leftRaw.assumingMemoryBound(to: Float.self)
+                let right = rightRaw.assumingMemoryBound(to: Float.self)
+                for i in 0..<frameCount {
+                    destination[i] = (left[i] + right[i]) * 0.5
+                }
+            } else {
+                let scale = 1.0 / Float(expectedChannelCount)
+                for i in 0..<frameCount {
+                    destination[i] = 0.0
+                }
+                for ch in 0..<expectedChannelCount {
+                    guard let rawPtr = bufferList[ch].mData else { return nil }
+                    let src = rawPtr.assumingMemoryBound(to: Float.self)
+                    for i in 0..<frameCount {
+                        destination[i] += src[i] * scale
+                    }
+                }
+            }
+            return frameCount
+        }
+    }
+
+    // MARK: - Lifecycle (AudioInputSource)
 
     public func startStreaming(completion: @escaping @Sendable (Result<Void, Error>) -> Void) {
         stateLock.lock()
@@ -305,20 +509,22 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
             return
         }
 
- //Cancel any previous pending start gate
-        pendingStartGate?.fire(.failure(AudioCaptureProcessTapError.cancelled))
-
+        // Cancel any previous pending start gate
+        let prevGate = pendingStartGate
         let gate = ProcessTapStartCompletionGate(completion)
         self.pendingStartGate = gate
         self.nonSilentFrameCount = 0
         self.silenceWatchdogFired = false
-        self.ioProcCallbackCount = 0
+        self.hasEverReceivedAudio = false
+        self.drainCallbackCount = 0
         self.lastPeakAmplitude = 0.0
         stateLock.unlock()
 
+        prevGate?.fire(.failure(AudioCaptureProcessTapError.cancelled))
+
         captureQueue.async { [weak self] in
             guard let self = self else { return }
-            self.setupAndStartTap(gate: gate)
+            self.setupAndStartTap(gate: gate, isInternalReSetup: false)
         }
     }
 
@@ -326,34 +532,76 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
         stateLock.lock()
         let gate = pendingStartGate
         pendingStartGate = nil
-        let wasActive = isStreamingActive || isDeviceStarted || activeIOProcID != nil || activeAggregateDeviceID != 0 || activeTapID != 0
-        isStreamingActive = false
         stateLock.unlock()
 
- //Cancel in-flight start if present
+        // Cancel in-flight start if present before blocking on captureQueue
         gate?.fire(.failure(AudioCaptureProcessTapError.cancelled))
 
-        if wasActive {
-            teardownCoreAudioResources()
+        // Bump generation + halt RT callbacks immediately, then run ordered teardown on captureQueue
+        _ = tapGeneration.wrappingAdd(1, ordering: .relaxed)
+        isStreamingActiveFlag.store(0, ordering: .relaxed)
+
+        runOnCaptureQueueSync {
+            self.teardownCoreAudioResources(resetStickyAudio: true)
         }
     }
 
- //MARK: - Core Audio Setup & Pipeline
+    // MARK: - Core Audio Setup & Pipeline (Always on captureQueue)
 
-    private func setupAndStartTap(gate: ProcessTapStartCompletionGate) {
-        stateLock.lock()
-        guard pendingStartGate === gate else {
+    private func setupAndStartTap(gate: ProcessTapStartCompletionGate?, isInternalReSetup: Bool) {
+        if let gate = gate {
+            stateLock.lock()
+            guard pendingStartGate === gate else {
+                stateLock.unlock()
+                gate.fire(.failure(AudioCaptureProcessTapError.cancelled))
+                return
+            }
             stateLock.unlock()
-            gate.fire(.failure(AudioCaptureProcessTapError.cancelled))
-            return
         }
+
+        let currentGen = tapGeneration.wrappingAdd(1, ordering: .relaxed).newValue
+        rawIOProcCallbacks.store(0, ordering: .relaxed)
+        rawIOProcFrames.store(0, ordering: .relaxed)
+        rawNonZeroBuffers.store(0, ordering: .relaxed)
+
+        stateLock.lock()
+        self.nonSilentFrameCount = 0
+        self.silenceWatchdogFired = false
+        self.drainCallbackCount = 0
+        self.lastPeakAmplitude = 0.0
         stateLock.unlock()
 
- //1. Resolve current PID to AudioObjectID for self-exclusion
+        // Hermetic test override path (zero Core Audio HAL calls)
+        if let setupOverride = setupTapOverride {
+            switch setupOverride() {
+            case .failure(let error):
+                failSetup(gate: gate, error: error, isInternalReSetup: isInternalReSetup)
+                return
+            case .success:
+                stateLock.lock()
+                if let gate = gate, pendingStartGate !== gate {
+                    stateLock.unlock()
+                    teardownCoreAudioResources(resetStickyAudio: !isInternalReSetup)
+                    gate.fire(.failure(AudioCaptureProcessTapError.cancelled))
+                    return
+                }
+                self.isStreamingActive = true
+                if gate != nil {
+                    self.pendingStartGate = nil
+                }
+                stateLock.unlock()
+                isStreamingActiveFlag.store(1, ordering: .relaxed)
+                gate?.fire(.success(()))
+                armSilenceWatchdog(generation: currentGen)
+                return
+            }
+        }
+
+        // 1. Resolve current PID to AudioObjectID for self-exclusion
         let currentPID = ProcessInfo.processInfo.processIdentifier
         let selfAudioObjectID = Self.resolveProcessAudioObjectID(forPID: currentPID)
 
- //2. Create CATapDescription
+        // 2. Create stereo global CATapDescription excluding Echo itself
         var excludedProcesses: [AudioObjectID] = []
         if let selfAudioObjectID = selfAudioObjectID {
             excludedProcesses.append(selfAudioObjectID)
@@ -362,85 +610,106 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
         let tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: excludedProcesses)
         tapDesc.isPrivate = true
 
- //3. Create Process Tap
+        // 3. Create Process Tap
         var tapID: AudioObjectID = 0
         let tapStatus = AudioHardwareCreateProcessTap(tapDesc, &tapID)
         guard tapStatus == noErr, tapID != 0 else {
             AppLogger.shared.error("Failed to create process tap (status: \(tapStatus))", subsystem: "AudioCaptureProcessTap")
-            failSetup(gate: gate, error: AudioCaptureProcessTapError.tapCreationFailed(tapStatus))
+            failSetup(gate: gate, error: AudioCaptureProcessTapError.tapCreationFailed(tapStatus), isInternalReSetup: isInternalReSetup)
             return
         }
 
         stateLock.lock()
         self.activeTapID = tapID
-        guard pendingStartGate === gate else {
+        if let gate = gate, pendingStartGate !== gate {
             stateLock.unlock()
-            teardownCoreAudioResources()
+            teardownCoreAudioResources(resetStickyAudio: !isInternalReSetup)
             gate.fire(.failure(AudioCaptureProcessTapError.cancelled))
             return
         }
         stateLock.unlock()
 
- //4. Retrieve Tap UID
+        // 4. Retrieve Tap UID
         guard let tapUID = Self.getTapUID(for: tapID) else {
             AppLogger.shared.error("Failed to retrieve tap UID", subsystem: "AudioCaptureProcessTap")
-            failSetup(gate: gate, error: AudioCaptureProcessTapError.tapUIDRetrievalFailed(kAudioHardwareUnspecifiedError))
+            failSetup(gate: gate, error: AudioCaptureProcessTapError.tapUIDRetrievalFailed(kAudioHardwareUnspecifiedError), isInternalReSetup: isInternalReSetup)
             return
         }
 
- //5. Query Tap AudioStreamBasicDescription
-        let asbd = Self.getTapFormat(for: tapID)
-        if var asbd = asbd, let format = AVAudioFormat(streamDescription: &asbd) {
-            self.tapFormat = format
-        } else {
- //Default high-fidelity fallback format for macOS system output
-            self.tapFormat = AVAudioFormat(standardFormatWithSampleRate: 48000.0, channels: 2)
-        }
-
- //6. Create Private Aggregate Device (Apple reference configuration with clock sub-device)
+        // 5. Create Tap-Only Private Aggregate Device (autostart = 0, no output sub-device)
         let tapDict: [String: Any] = [
             kAudioSubTapUIDKey: tapUID,
             kAudioSubTapDriftCompensationKey: 1
         ]
-        var aggregateDesc: [String: Any] = [
+        let aggregateDesc: [String: Any] = [
             kAudioAggregateDeviceNameKey: "Echo Private Tap Device",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceTapListKey: [tapDict],
-            kAudioAggregateDeviceTapAutoStartKey: 1,
+            kAudioAggregateDeviceTapAutoStartKey: 0,
             kAudioAggregateDeviceIsPrivateKey: 1,
             kAudioAggregateDeviceIsStackedKey: 0
         ]
-
-        if let defaultOutputID = Self.getDefaultOutputDeviceID(),
-           let defaultOutputUID = Self.getDeviceUID(for: defaultOutputID) {
-            let subDeviceDict: [String: Any] = [
-                kAudioSubDeviceUIDKey: defaultOutputUID
-            ]
-            aggregateDesc[kAudioAggregateDeviceMainSubDeviceKey] = defaultOutputUID
-            aggregateDesc[kAudioAggregateDeviceSubDeviceListKey] = [subDeviceDict]
-        }
 
         var aggregateID: AudioDeviceID = 0
         let aggStatus = AudioHardwareCreateAggregateDevice(aggregateDesc as CFDictionary, &aggregateID)
         guard aggStatus == noErr, aggregateID != 0 else {
             AppLogger.shared.error("Failed to create aggregate device (status: \(aggStatus))", subsystem: "AudioCaptureProcessTap")
-            failSetup(gate: gate, error: AudioCaptureProcessTapError.aggregateDeviceCreationFailed(aggStatus))
+            failSetup(gate: gate, error: AudioCaptureProcessTapError.aggregateDeviceCreationFailed(aggStatus), isInternalReSetup: isInternalReSetup)
             return
         }
 
         stateLock.lock()
         self.activeAggregateDeviceID = aggregateID
-        guard pendingStartGate === gate else {
+        if let gate = gate, pendingStartGate !== gate {
             stateLock.unlock()
-            teardownCoreAudioResources()
+            teardownCoreAudioResources(resetStickyAudio: !isInternalReSetup)
             gate.fire(.failure(AudioCaptureProcessTapError.cancelled))
             return
         }
         stateLock.unlock()
 
- //7. Install IOProc
+        // 6. Query and Validate Tap ASBD (fail-closed; no silent 48 kHz/2ch fallback)
+        let rawASBD: AudioStreamBasicDescription?
+        if let tapASBD = Self.getTapFormat(for: tapID), tapASBD.mSampleRate > 0 {
+            rawASBD = tapASBD
+        } else {
+            rawASBD = Self.getAggregateInputFormat(for: aggregateID)
+        }
+
+        guard let asbd = rawASBD else {
+            let msg = "Could not query Core Audio tap or aggregate input stream format."
+            AppLogger.shared.error(msg, subsystem: "AudioCaptureProcessTap")
+            failSetup(gate: gate, error: AudioCaptureProcessTapError.streamInitFailed(msg), isInternalReSetup: isInternalReSetup)
+            return
+        }
+
+        let validatedFormat: ValidatedTapFormat
+        switch Self.validateTapASBD(asbd) {
+        case .success(let fmt):
+            validatedFormat = fmt
+        case .failure(let err):
+            AppLogger.shared.error("Invalid tap ASBD: \(err.localizedDescription)", subsystem: "AudioCaptureProcessTap")
+            failSetup(gate: gate, error: err, isInternalReSetup: isInternalReSetup)
+            return
+        }
+
+        // Format fields are immutable while IOProc is running
+        self.tapSampleRate = validatedFormat.sampleRate
+        self.tapChannelCount = validatedFormat.channelCount
+        self.tapIsNonInterleaved = validatedFormat.isNonInterleaved
+
+        // Ensure fixed-size RT mono scratch buffer covers max IOProc frame size (floored at 8192)
+        let maxFrames = max(Self.minimumScratchFrames, Self.getMaxBufferFrameSize(for: aggregateID) ?? Self.minimumScratchFrames)
+        if rtMonoScratchBuffer.count < maxFrames {
+            rtMonoScratchBuffer.baseAddress?.deallocate()
+            let newPtr = UnsafeMutablePointer<Float>.allocate(capacity: maxFrames)
+            newPtr.initialize(repeating: 0.0, count: maxFrames)
+            rtMonoScratchBuffer = UnsafeMutableBufferPointer(start: newPtr, count: maxFrames)
+        }
+
+        // 7. Install IOProc
         var ioProcID: AudioDeviceIOProcID?
-        let procStatus = AudioDeviceCreateIOProcID(aggregateID, { (deviceID, inNow, inInputData, inInputTime, outOutputData, inOutputTime, inClientData) -> OSStatus in
+        let procStatus = AudioDeviceCreateIOProcID(aggregateID, { (_, _, inInputData, _, _, _, inClientData) -> OSStatus in
             guard let inClientData = inClientData else { return noErr }
             let tap = Unmanaged<AudioCaptureProcessTap>.fromOpaque(inClientData).takeUnretainedValue()
             tap.handleIOProcData(inInputData: inInputData)
@@ -449,86 +718,118 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
 
         guard procStatus == noErr, let proc = ioProcID else {
             AppLogger.shared.error("Failed to create IOProc (status: \(procStatus))", subsystem: "AudioCaptureProcessTap")
-            failSetup(gate: gate, error: AudioCaptureProcessTapError.ioProcCreationFailed(procStatus))
+            failSetup(gate: gate, error: AudioCaptureProcessTapError.ioProcCreationFailed(procStatus), isInternalReSetup: isInternalReSetup)
             return
         }
 
         stateLock.lock()
         self.activeIOProcID = proc
-        guard pendingStartGate === gate else {
+        if let gate = gate, pendingStartGate !== gate {
             stateLock.unlock()
-            teardownCoreAudioResources()
+            teardownCoreAudioResources(resetStickyAudio: !isInternalReSetup)
             gate.fire(.failure(AudioCaptureProcessTapError.cancelled))
             return
         }
         stateLock.unlock()
 
- //8. Start Aggregate Device
+        // 8. Prepare ingress buffer, resampler, and signal source before starting IOProc
         self.ingressBuffer.reset()
+        self.resetConverter()
         let signalSource = DispatchSource.makeUserDataAddSource(queue: self.captureQueue)
         signalSource.setEventHandler { [weak self] in
             self?.drainIngressBuffer()
         }
         signalSource.resume()
         self.ingressSignalSource = signalSource
-        OSMemoryBarrier()
+        self.isStreamingActiveFlag.store(1, ordering: .releasing)
 
+        // 9. Start Aggregate Device
         let startStatus = AudioDeviceStart(aggregateID, proc)
         guard startStatus == noErr else {
+            self.isStreamingActiveFlag.store(0, ordering: .relaxed)
             AppLogger.shared.error("Failed to start aggregate device (status: \(startStatus))", subsystem: "AudioCaptureProcessTap")
-            failSetup(gate: gate, error: AudioCaptureProcessTapError.deviceStartFailed(startStatus))
+            failSetup(gate: gate, error: AudioCaptureProcessTapError.deviceStartFailed(startStatus), isInternalReSetup: isInternalReSetup)
             return
         }
 
         stateLock.lock()
-        guard pendingStartGate === gate else {
+        if let gate = gate, pendingStartGate !== gate {
             self.isDeviceStarted = true
             stateLock.unlock()
-            teardownCoreAudioResources()
+            teardownCoreAudioResources(resetStickyAudio: !isInternalReSetup)
             gate.fire(.failure(AudioCaptureProcessTapError.cancelled))
             return
         }
         self.isDeviceStarted = true
         self.isStreamingActive = true
-        self.pendingStartGate = nil
-        self.isStreamingActiveFlag = 1
-        OSMemoryBarrier()
+        if gate != nil {
+            self.pendingStartGate = nil
+        }
         stateLock.unlock()
 
-        AppLogger.shared.info("AudioCaptureProcessTap started successfully (TapID: \(tapID), AggregateID: \(aggregateID))", subsystem: "AudioCaptureProcessTap")
-        gate.fire(.success(()))
+        // 10. Install format / route-change property listeners
+        installPropertyListeners(tapID: tapID, generation: currentGen)
 
- //9. Arm Fail-Closed 5-Second Silence Watchdog
-        armSilenceWatchdog()
+        AppLogger.shared.info(
+            "AudioCaptureProcessTap started (TapID: \(tapID), AggregateID: \(aggregateID), rate: \(Int(validatedFormat.sampleRate))Hz, ch: \(validatedFormat.channelCount), nonInterleaved: \(validatedFormat.isNonInterleaved), scratchFrames: \(rtMonoScratchBuffer.count))",
+            subsystem: "AudioCaptureProcessTap"
+        )
+        gate?.fire(.success(()))
+
+        // 11. Arm 5-second silence watchdog bound to currentGen
+        armSilenceWatchdog(generation: currentGen)
     }
 
-    private func failSetup(gate: ProcessTapStartCompletionGate, error: Error) {
-        teardownCoreAudioResources()
-        gate.fire(.failure(error))
+    private func failSetup(gate: ProcessTapStartCompletionGate?, error: Error, isInternalReSetup: Bool) {
+        teardownCoreAudioResources(resetStickyAudio: !isInternalReSetup)
+        if let gate = gate {
+            gate.fire(.failure(error))
+        } else if isInternalReSetup {
+            deliverErrorAsync(error)
+        }
     }
 
-    private func teardownCoreAudioResources() {
-        self.isStreamingActiveFlag = 0
-        OSMemoryBarrier()
+    /// Strict ordered teardown on captureQueue:
+    /// 1. Bump tapGeneration, cancel pending work items, clear isStreamingActiveFlag
+    /// 2. AudioDeviceStop
+    /// 3. AudioDeviceDestroyIOProcID (IOProc is now guaranteed quiescent)
+    /// 4. Remove Core Audio property listeners
+    /// 5. Cancel & nil ingressSignalSource
+    /// 6. AudioHardwareDestroyAggregateDevice
+    /// 7. AudioHardwareDestroyProcessTap
+    /// 8. Synchronously reset ingressBuffer and resampler state
+    private func teardownCoreAudioResources(resetStickyAudio: Bool) {
+        _ = tapGeneration.wrappingAdd(1, ordering: .relaxed)
+        isStreamingActiveFlag.store(0, ordering: .relaxed)
 
-        let sourceToCancel = self.ingressSignalSource
-        self.ingressSignalSource = nil
-        sourceToCancel?.cancel()
+        watchdogWorkItem?.cancel()
+        watchdogWorkItem = nil
+        routeDebounceWorkItem?.cancel()
+        routeDebounceWorkItem = nil
 
         stateLock.lock()
         let aggID = self.activeAggregateDeviceID
         let procID = self.activeIOProcID
         let tapID = self.activeTapID
         let wasStarted = self.isDeviceStarted
+        let drainCount = self.drainCallbackCount
+        let peak = self.lastPeakAmplitude
 
         self.isDeviceStarted = false
         self.activeIOProcID = nil
         self.activeAggregateDeviceID = 0
         self.activeTapID = 0
         self.isStreamingActive = false
+        if resetStickyAudio {
+            self.hasEverReceivedAudio = false
+        }
         stateLock.unlock()
 
- //1. Stop audio device
+        if let teardownOverride = teardownTapOverride {
+            teardownOverride()
+        }
+
+        // 2. Stop audio device
         if wasStarted, aggID != 0, let proc = procID {
             let stopStatus = AudioDeviceStop(aggID, proc)
             if stopStatus != noErr {
@@ -536,7 +837,7 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
             }
         }
 
- //2. Destroy IOProc callback
+        // 3. Destroy IOProc callback (guarantees no IOProc callback executes after this returns)
         if aggID != 0, let proc = procID {
             let destroyProcStatus = AudioDeviceDestroyIOProcID(aggID, proc)
             if destroyProcStatus != noErr {
@@ -544,7 +845,15 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
             }
         }
 
- //3. Destroy aggregate device
+        // 4. Remove Core Audio property listeners
+        removePropertyListeners()
+
+        // 5. Cancel and nil ingress signal source (safe now that IOProc is destroyed)
+        let sourceToCancel = self.ingressSignalSource
+        self.ingressSignalSource = nil
+        sourceToCancel?.cancel()
+
+        // 6. Destroy aggregate device
         if aggID != 0 {
             let destroyAggStatus = AudioHardwareDestroyAggregateDevice(aggID)
             if destroyAggStatus != noErr {
@@ -552,7 +861,7 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
             }
         }
 
- //4. Destroy process tap
+        // 7. Destroy process tap
         if tapID != 0 {
             let destroyTapStatus = AudioHardwareDestroyProcessTap(tapID)
             if destroyTapStatus != noErr {
@@ -560,121 +869,191 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
             }
         }
 
- //Reset ingress buffer asynchronously on captureQueue after IOProc is destroyed
- //so any in-flight callbacks finish before resetting.
-        self.captureQueue.async { [weak self] in
-            self?.ingressBuffer.reset()
-        }
+        // 8. Synchronously reset ingress ring buffer and cached resampler state
+        let rawCallbacks = rawIOProcCallbacks.load(ordering: .relaxed)
+        let rawFrames = rawIOProcFrames.load(ordering: .relaxed)
+        let rawNonZero = rawNonZeroBuffers.load(ordering: .relaxed)
+        let dropped = ingressBuffer.readAndResetOverflowCount()
+        ingressBuffer.reset()
+        resetConverter()
 
-        AppLogger.shared.debug("AudioCaptureProcessTap resources cleanly torn down in reverse order.", subsystem: "AudioCaptureProcessTap")
+        if aggID != 0 || tapID != 0 {
+            AppLogger.shared.debug(
+                "AudioCaptureProcessTap torn down (rawIOProc: \(rawCallbacks), rawFrames: \(rawFrames), rawNonZero: \(rawNonZero), drainCallbacks: \(drainCount), dropped: \(dropped), peak: \(String(format: "%.4f", peak)))",
+                subsystem: "AudioCaptureProcessTap"
+            )
+        }
     }
 
- //MARK: - Audio IOProc Data Handling
+    // MARK: - Format & Route-Change Listeners (captureQueue)
 
- ///Real-time Core Audio IOProc callback.
- ///Strictly lock-free, zero-allocation, and non-blocking: copies raw samples into the pre-allocated
- ///ingress ring buffer and signals the captureQueue dispatch source.
+    private func installPropertyListeners(tapID: AudioObjectID, generation: UInt64) {
+        removePropertyListeners()
+
+        var tapFormatAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let formatBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRouteOrFormatReSetup(expectedGeneration: generation, reason: "kAudioTapPropertyFormat")
+        }
+        if AudioObjectAddPropertyListenerBlock(tapID, &tapFormatAddr, captureQueue, formatBlock) == noErr {
+            self.tapFormatListenerBlock = formatBlock
+            self.listenerTapID = tapID
+        }
+
+        var defaultOutAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let routeBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRouteOrFormatReSetup(expectedGeneration: generation, reason: "kAudioHardwarePropertyDefaultOutputDevice")
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defaultOutAddr, captureQueue, routeBlock) == noErr {
+            self.defaultOutputListenerBlock = routeBlock
+        }
+    }
+
+    private func removePropertyListeners() {
+        if let formatBlock = tapFormatListenerBlock, listenerTapID != 0 {
+            var tapFormatAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioTapPropertyFormat,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(listenerTapID, &tapFormatAddr, captureQueue, formatBlock)
+        }
+        tapFormatListenerBlock = nil
+        listenerTapID = 0
+
+        if let routeBlock = defaultOutputListenerBlock {
+            var defaultOutAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defaultOutAddr, captureQueue, routeBlock)
+        }
+        defaultOutputListenerBlock = nil
+    }
+
+    internal func scheduleRouteOrFormatReSetup(expectedGeneration: UInt64, reason: String) {
+        captureQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.tapGeneration.load(ordering: .relaxed) == expectedGeneration else { return }
+            self.stateLock.lock()
+            let active = self.isStreamingActive
+            self.stateLock.unlock()
+            guard active else { return }
+
+            self.routeDebounceWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                guard self.tapGeneration.load(ordering: .relaxed) == expectedGeneration else { return }
+                self.stateLock.lock()
+                let stillActive = self.isStreamingActive
+                self.stateLock.unlock()
+                guard stillActive else { return }
+
+                AppLogger.shared.info("AudioCaptureProcessTap route/format change detected (\(reason)); restarting tap cleanly.", subsystem: "AudioCaptureProcessTap")
+                self.teardownCoreAudioResources(resetStickyAudio: false)
+                self.setupAndStartTap(gate: nil, isInternalReSetup: true)
+            }
+            self.routeDebounceWorkItem = item
+            self.captureQueue.asyncAfter(deadline: .now() + self.routeChangeDebounceInterval, execute: item)
+        }
+    }
+
+    // MARK: - Audio IOProc Data Handling
+
+    /// Real-time Core Audio IOProc callback.
+    /// Strictly lock-free, zero-allocation, and non-blocking: validates & downmixes into fixed scratch buffer,
+    /// writes mono Float32 into the SPSC atomic ring buffer, and signals captureQueue.
     private func handleIOProcData(inInputData: UnsafePointer<AudioBufferList>) {
-        OSMemoryBarrier()
-        guard isStreamingActiveFlag == 1 else { return }
+        guard isStreamingActiveFlag.load(ordering: .acquiring) == 1 else { return }
         guard let signalSource = self.ingressSignalSource else { return }
 
-        let bufferList = inInputData.pointee
-        guard bufferList.mNumberBuffers > 0 else { return }
+        _ = rawIOProcCallbacks.wrappingAdd(1, ordering: .relaxed)
 
-        let buffer = bufferList.mBuffers
-        guard let rawPointer = buffer.mData, buffer.mDataByteSize > 0 else { return }
+        let bufferList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+        guard let frameCount = Self.downmixToMono(
+            bufferList: bufferList,
+            expectedChannelCount: tapChannelCount,
+            isNonInterleaved: tapIsNonInterleaved,
+            destination: rtMonoScratchBuffer
+        ), let scratchBase = rtMonoScratchBuffer.baseAddress else {
+            ingressBuffer.recordDroppedBuffer()
+            return
+        }
 
-        let sampleCount = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
-        guard sampleCount > 0 else { return }
+        _ = rawIOProcFrames.wrappingAdd(frameCount, ordering: .relaxed)
 
-        let floatData = rawPointer.assumingMemoryBound(to: Float.self)
-        if ingressBuffer.write(from: floatData, count: sampleCount) {
+        var hasSignal = false
+        for i in 0..<frameCount {
+            if abs(scratchBase[i]) > 0.0001 {
+                hasSignal = true
+                break
+            }
+        }
+        if hasSignal {
+            _ = rawNonZeroBuffers.wrappingAdd(1, ordering: .relaxed)
+        }
+
+        if ingressBuffer.write(from: scratchBase, count: frameCount) {
             signalSource.add(data: 1)
         }
     }
 
- ///Consumer event handler running asynchronously on captureQueue.
- ///Safely handles downmixing, resampling, silence tracking, and client callbacks off the real-time audio thread.
+    /// Consumer event handler running asynchronously on captureQueue.
+    /// Handles resampling to 16 kHz, silence tracking, and client callbacks off the real-time audio thread.
     private func drainIngressBuffer() {
         let drops = ingressBuffer.readAndResetOverflowCount()
         if drops > 0 {
-            AppLogger.shared.warn("Process tap ingress ring buffer overflow: dropped \(drops) audio buffer(s)", subsystem: "AudioCaptureProcessTap")
+            AppLogger.shared.warn("Process tap ingress ring buffer overflow or incompatible layout: dropped \(drops) buffer(s)", subsystem: "AudioCaptureProcessTap")
         }
 
- //Note: tapFormat is negotiated at aggregate device setup and remains fixed
- //for the lifetime of the process tap session. Its channelCount is constant.
-        let channelCount = Int(tapFormat?.channelCount ?? 2)
-        let inputSampleRate = tapFormat?.sampleRate ?? 48000.0
-
-        let sampleCount = ingressBuffer.readAvailable(into: &ingressDrainBuffer, channelCount: channelCount)
-        guard sampleCount > 0 else { return }
-
-        let frameCount = sampleCount / channelCount
+        let frameCount = ingressBuffer.readAvailable(into: &ingressDrainBuffer)
         guard frameCount > 0 else { return }
 
- //Downmix directly into staging buffer
-        if stagingMonoBuffer.count < frameCount {
-            stagingMonoBuffer = [Float](repeating: 0.0, count: frameCount)
-        }
+        let monoSlice = Array(ingressDrainBuffer[0..<frameCount])
 
-        if channelCount == 1 {
-            for i in 0..<frameCount {
-                stagingMonoBuffer[i] = ingressDrainBuffer[i]
-            }
-        } else if channelCount == 2 {
-            for i in 0..<frameCount {
-                let left = ingressDrainBuffer[i * 2]
-                let right = ingressDrainBuffer[i * 2 + 1]
-                stagingMonoBuffer[i] = (left + right) * 0.5
-            }
-        } else {
-            let scale = 1.0 / Float(channelCount)
-            for i in 0..<frameCount {
-                var sum: Float = 0.0
-                for ch in 0..<channelCount {
-                    sum += ingressDrainBuffer[i * channelCount + ch]
-                }
-                stagingMonoBuffer[i] = sum * scale
-            }
-        }
-
-        let monoSlice = Array(stagingMonoBuffer[0..<frameCount])
-
- //Resample from hardware rate (e.g. 48kHz / 44.1kHz) to 16,000 Hz mono Float32
-        guard let resampled = resampleTo16kHz(monoSamples: monoSlice, inputSampleRate: inputSampleRate) else {
+        guard let resampled = resampleTo16kHz(monoSamples: monoSlice, inputSampleRate: tapSampleRate), !resampled.isEmpty else {
             return
         }
 
- //Compute RMS and peak audio metering levels
         let (rms, peakVal) = AudioMetering.calculate(resampled)
 
- //Track non-silent frames and peak amplitude for watchdog diagnostics
         stateLock.lock()
-        ioProcCallbackCount += 1
+        drainCallbackCount += 1
         if peakVal > self.lastPeakAmplitude {
             self.lastPeakAmplitude = peakVal
         }
         if peakVal > 0.0001 || rms > 0.0001 {
             nonSilentFrameCount += resampled.count
+            hasEverReceivedAudio = true
         }
-        stateLock.unlock()
-
- //Dispatch callbacks safely on captureQueue
-        let levelCallback: (@Sendable (Float, Float) -> Void)?
-        let samplesCallback: (@Sendable ([Float]) -> Void)?
-        stateLock.lock()
-        levelCallback = _onAudioLevel
-        samplesCallback = _onSamplesCaptured
+        let levelCallback = _onAudioLevel
+        let samplesCallback = _onSamplesCaptured
         stateLock.unlock()
 
         levelCallback?(rms, peakVal)
         samplesCallback?(resampled)
     }
 
- //MARK: - Resampling Helper
+    // MARK: - Resampling Helper
+
+    private func resetConverter() {
+        converterLock.lock()
+        converter?.reset()
+        converter = nil
+        lastInputFormat = nil
+        converterLock.unlock()
+    }
 
     public func resampleTo16kHz(monoSamples: [Float], inputSampleRate: Double) -> [Float]? {
+        guard !monoSamples.isEmpty, inputSampleRate > 0 else { return nil }
         if abs(inputSampleRate - 16000.0) < 1.0 {
             return monoSamples
         }
@@ -702,7 +1081,7 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
         }
         inputBuffer.frameLength = AVAudioFrameCount(monoSamples.count)
         if let dest = inputBuffer.floatChannelData?[0] {
-            dest.initialize(from: monoSamples, count: monoSamples.count)
+            dest.update(from: monoSamples, count: monoSamples.count)
         }
 
         let sampleRateRatio = 16000.0 / inputSampleRate
@@ -716,7 +1095,8 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
 
         let inputBlock: AVAudioConverterInputBlock = { _, outStatus in
             if isConsumed {
-                outStatus.pointee = .endOfStream
+                // Use .noDataNow (not .endOfStream) so the cached converter stays active across live callbacks
+                outStatus.pointee = .noDataNow
                 return nil
             }
             isConsumed = true
@@ -734,83 +1114,101 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
         return nil
     }
 
- //MARK: - Silence Watchdog
+    // MARK: - Silence Watchdog
 
-    internal var silenceWatchdogTimeout: TimeInterval = 5.0
-
-    internal func armSilenceWatchdog() {
+    internal func armSilenceWatchdog(generation: UInt64? = nil) {
+        let expectedGen = generation ?? tapGeneration.load(ordering: .relaxed)
         let timeout = silenceWatchdogTimeout
-        captureQueue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+        let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
+            guard self.tapGeneration.load(ordering: .relaxed) == expectedGen else { return }
+
             self.stateLock.lock()
             guard self.isStreamingActive, !self.silenceWatchdogFired else {
                 self.stateLock.unlock()
                 return
             }
             let frames = self.nonSilentFrameCount
-            let ioCount = self.ioProcCallbackCount
+            let drainCount = self.drainCallbackCount
             let peak = self.lastPeakAmplitude
+            let everHadAudio = self.hasEverReceivedAudio
+            let waitingCallback = self._onWaitingForAudio
             self.stateLock.unlock()
 
-            if frames == 0 {
-                let defaultOutputID = Self.getDefaultOutputDeviceID()
-                let devUID = defaultOutputID != nil ? (Self.getDeviceUID(for: defaultOutputID!) ?? "None") : "None"
-                let isRunning = self.isOutputRunning()
+            guard frames == 0 else { return }
 
- //If output device is NOT running (i.e. system audio is currently idle/silent),
- //do NOT fail the session. Keep waiting.
-                if !isRunning {
-                    AppLogger.shared.info(
-                        "AudioCaptureProcessTap: default output device is idle (isRunning: false, dev: [\(devUID)], ioCallbacks: \(ioCount)). Waiting for system audio playback...",
-                        subsystem: "AudioCaptureProcessTap"
-                    )
-                    self.stateLock.lock()
-                    let waitingCallback = self._onWaitingForAudio
-                    self.stateLock.unlock()
-                    waitingCallback?()
+            let devUID = self.defaultOutputUIDProvider() ?? "None"
+            let isRunning = self.isOutputRunning()
+            let rawCallbacks = self.rawIOProcCallbacks.load(ordering: .relaxed)
+            let rawFrames = self.rawIOProcFrames.load(ordering: .relaxed)
+            let rawNonZero = self.rawNonZeroBuffers.load(ordering: .relaxed)
 
- //Re-arm watchdog to check again
-                    self.armSilenceWatchdog()
-                    return
-                }
-
- //If output device IS running somewhere (or property read failed) but zero frames were captured, fail closed.
-                self.stateLock.lock()
-                self.silenceWatchdogFired = true
-                let errCallback = self._onError
-                self.stateLock.unlock()
-
-                AppLogger.shared.error(
-                    "AudioCaptureProcessTap \(timeout)s silence watchdog triggered: output is active (isRunning: true, dev: [\(devUID)]) but zero non-silent frames captured (ioCallbacks: \(ioCount), peak: \(peak)). Check Audio Capture permissions.",
+            // If output is idle OR this session already proved Audio Capture works (post-route-change silence),
+            // emit waiting-for-audio and keep waiting instead of aborting.
+            if !isRunning || everHadAudio {
+                AppLogger.shared.info(
+                    "AudioCaptureProcessTap waiting for audio (isRunning: \(isRunning), everHadAudio: \(everHadAudio), dev: [\(devUID)], rawIOProc: \(rawCallbacks), rawFrames: \(rawFrames), drain: \(drainCount))",
                     subsystem: "AudioCaptureProcessTap"
                 )
-                self.stopStreaming()
-                errCallback?(AudioCaptureProcessTapError.silenceDetected)
+                waitingCallback?()
+                self.armSilenceWatchdog(generation: expectedGen)
+                return
             }
+
+            // Output is active and zero non-silent frames were ever captured -> fail closed
+            self.stateLock.lock()
+            guard self.isStreamingActive, !self.silenceWatchdogFired else {
+                self.stateLock.unlock()
+                return
+            }
+            self.silenceWatchdogFired = true
+            self.stateLock.unlock()
+
+            AppLogger.shared.error(
+                "AudioCaptureProcessTap \(timeout)s silence watchdog triggered: output is active (isRunning: true, dev: [\(devUID)]) but zero non-silent frames captured (rawIOProc: \(rawCallbacks), rawFrames: \(rawFrames), rawNonZero: \(rawNonZero), drain: \(drainCount), peak: \(peak)). Check Audio Capture permissions.",
+                subsystem: "AudioCaptureProcessTap"
+            )
+            self.teardownCoreAudioResources(resetStickyAudio: true)
+            self.deliverErrorAsync(AudioCaptureProcessTapError.silenceDetected)
+        }
+
+        captureQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.tapGeneration.load(ordering: .relaxed) == expectedGen else { return }
+            self.watchdogWorkItem?.cancel()
+            self.watchdogWorkItem = item
+            self.captureQueue.asyncAfter(deadline: .now() + timeout, execute: item)
         }
     }
 
-    internal func setStreamingActiveForTesting(_ active: Bool) {
+    internal func setStreamingActiveForTesting(_ active: Bool, hasEverReceivedAudio: Bool = false) {
         stateLock.lock()
         isStreamingActive = active
+        self.hasEverReceivedAudio = hasEverReceivedAudio
         if !active {
             silenceWatchdogFired = false
         }
         stateLock.unlock()
     }
 
- //MARK: - Core Audio Property Helpers
+    internal func currentTapGenerationForTesting() -> UInt64 {
+        tapGeneration.load(ordering: .relaxed)
+    }
 
- ///Generic helper to query a Core Audio property.
+    // MARK: - Core Audio Property Helpers
+
+    /// Generic helper to query a Core Audio property with configurable scope and element.
     public static func readProperty<T>(
         objectID: AudioObjectID,
         selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
         defaultValue: T
     ) -> T? {
         var address = AudioObjectPropertyAddress(
             mSelector: selector,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
+            mScope: scope,
+            mElement: element
         )
         var val = defaultValue
         var size = UInt32(MemoryLayout<T>.size)
@@ -819,7 +1217,7 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
         return val
     }
 
- ///Translates a PID to its Core Audio AudioObjectID.
+    /// Translates a PID to its Core Audio AudioObjectID.
     public static func resolveProcessAudioObjectID(forPID pid: pid_t) -> AudioObjectID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
@@ -843,7 +1241,7 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
         return processObjectID
     }
 
- ///Queries the unique identifier string for a Core Audio tap object.
+    /// Queries the unique identifier string for a Core Audio tap object.
     public static func getTapUID(for tapID: AudioObjectID) -> String? {
         guard let unmanaged: Unmanaged<CFString>? = readProperty(
             objectID: tapID,
@@ -853,7 +1251,7 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
         return cf.takeRetainedValue() as String
     }
 
- ///Queries the stream basic description format for a Core Audio tap object.
+    /// Queries the stream basic description format for a Core Audio tap object.
     public static func getTapFormat(for tapID: AudioObjectID) -> AudioStreamBasicDescription? {
         readProperty(
             objectID: tapID,
@@ -862,9 +1260,34 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
         )
     }
 
- //MARK: - Core Audio Device Helpers
+    /// Fallback query for the aggregate device's input stream format.
+    public static func getAggregateInputFormat(for aggregateID: AudioDeviceID) -> AudioStreamBasicDescription? {
+        readProperty(
+            objectID: aggregateID,
+            selector: kAudioDevicePropertyStreamFormat,
+            scope: kAudioObjectPropertyScopeInput,
+            element: kAudioObjectPropertyElementMain,
+            defaultValue: AudioStreamBasicDescription()
+        )
+    }
 
- ///Queries the default system output device ID.
+    /// Queries the maximum buffer frame size supported by a Core Audio device.
+    public static func getMaxBufferFrameSize(for deviceID: AudioDeviceID) -> Int? {
+        guard let range: AudioValueRange = readProperty(
+            objectID: deviceID,
+            selector: kAudioDevicePropertyBufferFrameSizeRange,
+            scope: kAudioObjectPropertyScopeGlobal,
+            element: kAudioObjectPropertyElementMain,
+            defaultValue: AudioValueRange(mMinimum: 0, mMaximum: 0)
+        ), range.mMaximum > 0 else {
+            return nil
+        }
+        return Int(range.mMaximum)
+    }
+
+    // MARK: - Core Audio Device Helpers
+
+    /// Queries the default system output device ID.
     public static func getDefaultOutputDeviceID() -> AudioDeviceID? {
         let id: AudioDeviceID? = readProperty(
             objectID: AudioObjectID(kAudioObjectSystemObject),
@@ -875,7 +1298,7 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
         return devID
     }
 
- ///Queries the unique identifier string for a Core Audio device.
+    /// Queries the unique identifier string for a Core Audio device.
     public static func getDeviceUID(for deviceID: AudioDeviceID) -> String? {
         guard let unmanaged: Unmanaged<CFString>? = readProperty(
             objectID: deviceID,
@@ -885,8 +1308,8 @@ public final class AudioCaptureProcessTap: NSObject, AudioInputSource, @unchecke
         return cf.takeRetainedValue() as String
     }
 
- ///Checks whether audio is currently playing through the device.
- ///Fails closed: if the property read fails, treats as running (true).
+    /// Checks whether audio is currently playing through the device.
+    /// Fails closed: if the property read fails, treats as running (true).
     public static func isDeviceRunningSomewhere(deviceID: AudioDeviceID) -> Bool {
         guard let isRunning: UInt32 = readProperty(
             objectID: deviceID,

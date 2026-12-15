@@ -460,8 +460,8 @@ public final class LiveSessionWriter: @unchecked Sendable {
         let frontmatter = makeInitialFrontmatter(startDate: sessionStartDate)
         var bodyLines: [String] = []
         for seg in segments {
+            guard TranscriptFormatter.shouldRenderInTranscript(seg) else { continue }
             let trimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
             let sourceTag = "[\(seg.source?.shortLabel ?? "Mic")]"
             let speakerTag = seg.displaySpeakerLabel.map { " \($0):" } ?? ""
             bodyLines.append("\(sourceTag)\(speakerTag) \(trimmed)  ")
@@ -470,7 +470,7 @@ public final class LiveSessionWriter: @unchecked Sendable {
         let footer = """
         ---
         *Session ended: \(sessionEndDate.description)*  
-        *Duration: \(durationFormatted) | Phrases: \(segments.count)*  
+        *Duration: \(durationFormatted) | Phrases: \(bodyLines.count)*  
         """
         let fullContent = "\(frontmatter)\(body)\n\n\(footer)\n"
 
@@ -483,8 +483,8 @@ public final class LiveSessionWriter: @unchecked Sendable {
             let trFrontmatter = makeInitialTranslationFrontmatter(startDate: sessionStartDate)
             var trBodyLines: [String] = []
             for seg in trSegments {
+                guard TranscriptFormatter.shouldRenderInTranscript(seg) else { continue }
                 let trimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
                 let sourceTag = "[\(seg.source?.shortLabel ?? "Mic")]"
                 let speakerTag = seg.displaySpeakerLabel.map { " \($0):" } ?? ""
                 trBodyLines.append("\(sourceTag)\(speakerTag) \(trimmed)  ")
@@ -493,7 +493,7 @@ public final class LiveSessionWriter: @unchecked Sendable {
             let trFooter = """
             ---
             *Session ended: \(sessionEndDate.description)*  
-            *Duration: \(durationFormatted) | Translated Phrases: \(trSegments.count)*  
+            *Duration: \(durationFormatted) | Translated Phrases: \(trBodyLines.count)*  
             """
             let trFullContent = "\(trFrontmatter)\(trBody)\n\n\(trFooter)\n"
 

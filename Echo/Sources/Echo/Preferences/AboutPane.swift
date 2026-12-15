@@ -18,7 +18,7 @@ public struct AboutPane: View {
             .padding(.top, 2)
             
             VStack(spacing: 2) {
-                Text("Project Echo")
+                Text("Echo")
                     .font(.system(size: 17, weight: .bold))
                     .foregroundColor(EchoTheme.onWhite)
                 

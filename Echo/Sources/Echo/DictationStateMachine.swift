@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import AVFoundation
 
 //MARK: - Application State Representation
 public enum DictationState: Equatable {
@@ -70,11 +71,21 @@ public final class DictationStateMachine {
         transcriptionSuccessObservers.append(observer)
     }
     
-    public let audioCapture = AudioCapture()
-    public var systemAudioCapture: any AudioInputSource { AudioInputSourceFactory.makeSystemAudioSource() }
-    public let liveCoordinator = LiveStreamingCoordinator.shared
-    private var whisperEngine: WhisperEngine?
+    public let audioCapture: AudioCapture
+    public let systemAudioCapture: any AudioInputSource
+    public let secondaryAudioCapture: AudioCapture
+    private let primaryMicSource: any AudioInputSource
+    private let secondaryMicSource: any AudioInputSource
+    public let liveCoordinator: LiveStreamingCoordinator
+    private var whisperEngine: (any WhisperTranscribing)?
     public var speakerDiarizer: any SpeakerDiarizing = SpeakerDiarizer()
+
+    internal var checkMicPermission: @Sendable () -> AVAudioApplication.recordPermission = {
+        AVAudioApplication.shared.recordPermission
+    }
+    internal var requestMicPermission: @Sendable () async -> Bool = {
+        await AudioCapture.requestMicrophonePermission()
+    }
     public var isDiarizationActive: Bool = false {
         didSet {
             liveCoordinator.setDiarizationActive(isDiarizationActive)
@@ -154,10 +165,34 @@ public final class DictationStateMachine {
  ///whisper.cpp's C API, not just a UI hiccup.
     internal var pendingModelPath: String?
     
-    internal init() {
+    public var onAudioSourceReverted: (@Sendable (AudioInputMode) -> Void)?
+
+    internal init(
+        audioCapture: AudioCapture = AudioCapture(),
+        systemAudioCapture: (any AudioInputSource)? = nil,
+        secondaryAudioCapture: AudioCapture = AudioCapture(),
+        primaryMicSourceOverride: (any AudioInputSource)? = nil,
+        secondaryMicSourceOverride: (any AudioInputSource)? = nil,
+        liveCoordinator: LiveStreamingCoordinator = .shared
+    ) {
+        self.audioCapture = audioCapture
+        self.systemAudioCapture = systemAudioCapture ?? AudioInputSourceFactory.makeSystemAudioSource()
+        self.secondaryAudioCapture = secondaryAudioCapture
+        self.primaryMicSource = primaryMicSourceOverride ?? audioCapture
+        self.secondaryMicSource = secondaryMicSourceOverride ?? secondaryAudioCapture
+        self.liveCoordinator = liveCoordinator
+
         liveCoordinator.speakerDiarizer = speakerDiarizer
         liveCoordinator.onSessionAutoStopped = { [weak self] _ in
             self?.transitionToIdle()
+        }
+        liveCoordinator.onAudioSourceReverted = { [weak self] mode in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            self.appConfig.audioInputMode = mode
+            let callback = self.onAudioSourceReverted
+            self.stateLock.unlock()
+            callback?(mode)
         }
         liveCoordinator.onStreamingError = { [weak self] error in
             guard let self = self else { return }
@@ -166,6 +201,25 @@ public final class DictationStateMachine {
             self.stateLock.lock()
             self.currentState = .error(msg)
             self.stateLock.unlock()
+        }
+    }
+
+    internal func setEngineForTesting(_ engine: (any WhisperTranscribing)?, config: AppConfig? = nil) {
+        stateLock.lock()
+        self.whisperEngine = engine
+        self._isEngineLoaded = (engine != nil)
+        if let config = config {
+            self.appConfig = config
+        }
+        stateLock.unlock()
+    }
+
+    private func applySelectedMicrophoneDevice(_ uid: String?) {
+        if audioCapture.currentDeviceUID != uid {
+            audioCapture.setInputDevice(uid: uid)
+        }
+        if secondaryAudioCapture.currentDeviceUID != uid {
+            secondaryAudioCapture.setInputDevice(uid: uid)
         }
     }
     
@@ -198,6 +252,8 @@ public final class DictationStateMachine {
         self.isEngineLoadInFlight = false
         self.lastFailedModelPath = nil
         stateLock.unlock()
+
+        applySelectedMicrophoneDevice(config.selectedMicDeviceID)
         
         let resolvedPath = config.resolvedModelPath
         guard FileManager.default.fileExists(atPath: resolvedPath) else {
@@ -276,7 +332,7 @@ public final class DictationStateMachine {
     
     private func startRecording(mode: OutputMode) {
  //1. Permission checks
-        guard AudioCapture.checkMicrophonePermission() else {
+        guard checkMicPermission() == .granted else {
             let msg = "Microphone access is not granted. Please check System Settings."
             AppLogger.shared.error(msg, subsystem: "StateMachine")
             currentState = .error(msg)
@@ -285,6 +341,10 @@ public final class DictationStateMachine {
         
         if mode == .cursorPaste {
             _ = TextInsertion.checkAccessibilityPermission(prompt: false)
+        }
+        
+        if audioCapture.currentDeviceUID != appConfig.selectedMicDeviceID {
+            audioCapture.setInputDevice(uid: appConfig.selectedMicDeviceID)
         }
         
  //play the start cue from the engine layer, before
@@ -494,6 +554,11 @@ public final class DictationStateMachine {
         if oldConfig.language != config.language {
             AppLogger.shared.info("Transcription language updated: '\(oldConfig.language)' -> '\(config.language)'", subsystem: "StateMachine")
         }
+
+ //3. Apply selected microphone device if changed (AudioCapture ignores while actively capturing)
+        if oldConfig.selectedMicDeviceID != config.selectedMicDeviceID {
+            applySelectedMicrophoneDevice(config.selectedMicDeviceID)
+        }
     }
     
  ///Loads `path` as the active WhisperEngine on processingQueue, releasing whatever was loaded
@@ -676,12 +741,14 @@ public final class DictationStateMachine {
             return
         }
 
-        guard AudioCapture.checkMicrophonePermission() else {
-            let msg = "Microphone access is not granted. Please check System Settings."
-            AppLogger.shared.error(msg, subsystem: "StateMachine")
-            currentState = .error(msg)
-            stateLock.unlock()
-            return
+        if appConfig.audioInputMode == .microphone {
+            guard checkMicPermission() == .granted else {
+                let msg = "Microphone access is not granted. Please check System Settings."
+                AppLogger.shared.error(msg, subsystem: "StateMachine")
+                currentState = .error(msg)
+                stateLock.unlock()
+                return
+            }
         }
 
         guard let engine = whisperEngine else {
@@ -692,23 +759,133 @@ public final class DictationStateMachine {
             return
         }
 
-        playStartCueIfEnabled()
-
-        let source: any AudioInputSource = (appConfig.audioInputMode == .systemAudio) ? systemAudioCapture : audioCapture
-
         let configSnapshot = appConfig
         let effectiveMode = configSnapshot.audioInputMode
         let diarizeActive = self.isDiarizationActive
+        let diarizer = self.speakerDiarizer
+        let wantsSecondaryMic = (effectiveMode == .systemAudio && configSnapshot.includeMicrophoneInSystemAudio)
+
         isLiveStartPending = true
+        pendingStartOutcome = .none
         currentState = .starting(mode: effectiveMode, startedAt: Date())
+
+        if wantsSecondaryMic {
+            let perm = checkMicPermission()
+            switch perm {
+            case .granted:
+                playStartCueIfEnabled()
+                stateLock.unlock()
+                beginLiveCoordinatorStart(
+                    configSnapshot: configSnapshot,
+                    engine: engine,
+                    diarizeActive: diarizeActive,
+                    diarizer: diarizer,
+                    secondaryMic: secondaryMicSource,
+                    initialMicStatus: nil
+                )
+                return
+
+            case .denied:
+                playStartCueIfEnabled()
+                stateLock.unlock()
+                beginLiveCoordinatorStart(
+                    configSnapshot: configSnapshot,
+                    engine: engine,
+                    diarizeActive: diarizeActive,
+                    diarizer: diarizer,
+                    secondaryMic: nil,
+                    initialMicStatus: "Microphone permission denied - recording System Audio only."
+                )
+                return
+
+            case .undetermined:
+                let requestPermission = self.requestMicPermission
+                stateLock.unlock()
+                Task { [weak self] in
+                    let granted = await requestPermission()
+                    guard let self = self else { return }
+
+                    let interruptedOutcome: PendingStartOutcome? = self.stateLock.withLock {
+                        let outcome = self.pendingStartOutcome
+                        switch outcome {
+                        case .stop, .restart:
+                            self.isLiveStartPending = false
+                            self.pendingStartOutcome = .none
+                            self.currentState = .idle
+                            self.applyPendingModelSwapLocked()
+                            return outcome
+                        case .none:
+                            self.playStartCueIfEnabled()
+                            return nil
+                        }
+                    }
+
+                    if let outcome = interruptedOutcome {
+                        if case .restart = outcome {
+                            self.startLiveStreaming()
+                        }
+                        return
+                    }
+
+                    let secSource: (any AudioInputSource)? = granted ? self.secondaryMicSource : nil
+                    let micStatus: String? = granted ? nil : "Microphone permission not granted - recording System Audio only."
+                    self.beginLiveCoordinatorStart(
+                        configSnapshot: configSnapshot,
+                        engine: engine,
+                        diarizeActive: diarizeActive,
+                        diarizer: diarizer,
+                        secondaryMic: secSource,
+                        initialMicStatus: micStatus
+                    )
+                }
+                return
+
+            @unknown default:
+                playStartCueIfEnabled()
+                stateLock.unlock()
+                beginLiveCoordinatorStart(
+                    configSnapshot: configSnapshot,
+                    engine: engine,
+                    diarizeActive: diarizeActive,
+                    diarizer: diarizer,
+                    secondaryMic: nil,
+                    initialMicStatus: "Microphone permission denied - recording System Audio only."
+                )
+                return
+            }
+        }
+
+        playStartCueIfEnabled()
         stateLock.unlock()
+        beginLiveCoordinatorStart(
+            configSnapshot: configSnapshot,
+            engine: engine,
+            diarizeActive: diarizeActive,
+            diarizer: diarizer,
+            secondaryMic: nil,
+            initialMicStatus: nil
+        )
+    }
+
+    private func beginLiveCoordinatorStart(
+        configSnapshot: AppConfig,
+        engine: any WhisperTranscribing,
+        diarizeActive: Bool,
+        diarizer: any SpeakerDiarizing,
+        secondaryMic: (any AudioInputSource)?,
+        initialMicStatus: String?
+    ) {
+        applySelectedMicrophoneDevice(configSnapshot.selectedMicDeviceID)
+        let source: any AudioInputSource = (configSnapshot.audioInputMode == .systemAudio) ? systemAudioCapture : primaryMicSource
 
         liveCoordinator.startStreaming(
             config: configSnapshot,
             engine: engine,
             audioSource: source,
+            secondaryMicSource: secondaryMic,
+            initialMicStatus: initialMicStatus,
             isDiarizationActive: diarizeActive,
-            diarizer: speakerDiarizer
+            diarizer: diarizer
         ) { [weak self] result in
             guard let self = self else { return }
 
@@ -719,19 +896,6 @@ public final class DictationStateMachine {
             self.stateLock.unlock()
 
             func settleInterruptedStart() {
- //User asked to stop (outcome ==.stop), or asked to switch source
- //(outcome ==.restart) while process-tap/mic setup was still in flight.
- //Tear back down to.idle either way rather than leaving a session the user
- //didn't ask for in this shape.
- //
- //stopLiveStreamingLocked/discardRecording/
- //shutdown all record a pending start's interruption and return immediately
- //, without ever revisiting currentState - so if updateConfig
- //deferred a model swap while this start was pending (mustDefer checks
- //isLiveStartPending), nothing was left to apply it once the interruption
- //actually resolved back to idle here. Without this call a deferred model swap
- //would silently sit unapplied until some unrelated later idle transition (the
- //next batch recording, or the next streaming session's stop) picked it up.
                 self.stateLock.lock()
                 self.currentState = .idle
                 self.applyPendingModelSwapLocked()
@@ -742,19 +906,9 @@ public final class DictationStateMachine {
             case .success(let sessionInfo):
                 switch outcome {
                 case .stop, .restart:
- //The session did end up starting - tear it straight back down rather than
- //surprising the user with a recording they thought they'd cancelled (or
- //switched away from).
                     AppLogger.shared.info("Live streaming start completed after being interrupted; stopping immediately.", subsystem: "StateMachine")
                     _ = self.liveCoordinator.stopStreaming()
                     settleInterruptedStart()
- //switchAudioInputSource called during
- //.starting used to either race the original start's own completion ( //commit ) or just silently no-op onto a disabled HUD pill (my earlier
- //fix, 6a4c66b) - neither actually switches..restart means the user's actual
- //request (a source switch, not a stop) is still outstanding: honor it now
- //that the interrupted start has fully settled back to.idle.
- //appConfig.audioInputMode was already updated synchronously in
- //switchAudioInputSource, so this picks up the new source on its own.
                     if case .restart = outcome {
                         self.startLiveStreaming()
                     }
@@ -770,9 +924,6 @@ public final class DictationStateMachine {
             case .failure(let error):
                 switch outcome {
                 case .stop, .restart:
- //Interrupted and it failed anyway - nothing to tear down, just settle to
- //idle without surfacing a spurious error for a start the user already
- //moved past. Same deferred-model-swap reasoning as the success case above.
                     AppLogger.shared.debug("Live streaming start failed after being interrupted; ignoring.", subsystem: "StateMachine")
                     settleInterruptedStart()
                     if case .restart = outcome {
@@ -854,18 +1005,24 @@ public final class DictationStateMachine {
  //Record the preference immediately so it's correct even if nothing ends up
  //restarting (the.stop case just below).
             appConfig.audioInputMode = mode
-            if pendingStartOutcome != .stop {
+            let shouldCancelInFlight = (pendingStartOutcome != .stop)
+            if shouldCancelInFlight {
                 pendingStartOutcome = .restart(mode)
                 AppLogger.shared.info("Switch to \(mode.displayName) requested while a live streaming start is in flight; cancelling it and restarting with the new source.", subsystem: "StateMachine")
             }
  //else: a stop/discard/shutdown already claimed this pending start's interruption;
  //don't resurrect it as a restart, the user asked to stop.
             stateLock.unlock()
+            if shouldCancelInFlight {
+                liveCoordinator.discardStreaming()
+            }
             completion(.success(()))
             return
         }
 
-        let newSource: any AudioInputSource = (mode == .systemAudio) ? systemAudioCapture : audioCapture
+        let newSource: any AudioInputSource = (mode == .systemAudio) ? systemAudioCapture : primaryMicSource
+        let includeMic = appConfig.includeMicrophoneInSystemAudio
+        let selectedUID = appConfig.selectedMicDeviceID
         let isCurrentlyStreaming: Bool
         switch currentState {
         case .streaming:
@@ -883,7 +1040,22 @@ public final class DictationStateMachine {
             return
         }
 
-        liveCoordinator.switchAudioInputSource(to: newSource) { [weak self] result in
+        applySelectedMicrophoneDevice(selectedUID)
+        var secSource: (any AudioInputSource)? = nil
+        var secStatus: String? = nil
+        if mode == .systemAudio && includeMic {
+            if checkMicPermission() == .granted {
+                secSource = secondaryMicSource
+            } else {
+                secStatus = "Microphone permission not granted - recording System Audio only."
+            }
+        }
+
+        liveCoordinator.switchAudioInputSource(
+            to: newSource,
+            secondaryMicSource: secSource,
+            secondaryMicStatus: secStatus
+        ) { [weak self] result in
             guard let self = self else {
                 completion(result)
                 return
@@ -909,6 +1081,7 @@ public final class DictationStateMachine {
         if isLiveStartPending {
             pendingStartOutcome = .stop
             currentState = .idle
+            liveCoordinator.discardStreaming()
             AppLogger.shared.info("Cancelling in-flight live streaming start on stopLiveStreaming request.", subsystem: "StateMachine")
             let emptyResult = LiveSessionResult(
                 sessionId: "",
@@ -959,6 +1132,7 @@ public final class DictationStateMachine {
         stateLock.unlock()
 
         if startIsPending {
+            liveCoordinator.discardStreaming()
             AppLogger.shared.info("Cancelling in-flight live streaming start on toggle request.", subsystem: "StateMachine")
             return
         }
@@ -991,6 +1165,7 @@ public final class DictationStateMachine {
         if isLiveStartPending {
             pendingStartOutcome = .stop
             currentState = .idle
+            liveCoordinator.discardStreaming()
             AppLogger.shared.info("Cancelling in-flight live streaming start on discard request.", subsystem: "StateMachine")
             return
         }
@@ -1101,6 +1276,7 @@ public final class DictationStateMachine {
             _ = liveCoordinator.stopStreaming()
         }
         _ = audioCapture.stopRecording()
+        _ = secondaryAudioCapture.stopRecording()
         AudioCapture.clearEmergencyBuffer()
         currentState = .idle
         _isEngineLoaded = false

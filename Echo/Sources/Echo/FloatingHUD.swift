@@ -32,6 +32,9 @@ public struct FloatingHUDView: View {
                 if let warning = appState.liveAudioCapWarning {
                     liveAudioWarningBanner(warning)
                 }
+                if let micStatus = appState.secondaryMicStatus {
+                    secondaryMicStatusBanner(micStatus)
+                }
                 Spacer(minLength: 4)
                 liveStreamingBody
                 Spacer(minLength: 4)
@@ -351,14 +354,68 @@ public struct FloatingHUDView: View {
         .padding(.top, 4)
     }
 
+    private func secondaryMicStatusBanner(_ status: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "mic.slash.fill")
+                .font(.system(size: 9))
+                .foregroundColor(EchoTheme.yellow)
+            Text(status)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundColor(EchoTheme.onSlate)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(EchoTheme.yellow.opacity(0.15))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(EchoTheme.yellow.opacity(0.3), lineWidth: 1)
+        )
+        .padding(.horizontal, 14)
+        .padding(.top, 4)
+    }
+
+    internal static func audioInputPillPresentation(
+        mode: AudioInputMode,
+        includeMic: Bool
+    ) -> (label: String, icon: String) {
+        switch mode {
+        case .microphone:
+            return (mode.shortLabel, mode.iconName)
+        case .systemAudio:
+            if includeMic {
+                return ("Sys + Mic", "headphones")
+            }
+            return (mode.shortLabel, mode.iconName)
+        }
+    }
+
     private var audioInputModePill: some View {
-        Button(action: {
+        let showDualMic: Bool = {
+            switch appState.currentState {
+            case .streaming, .finalizing:
+                return appState.isSecondaryMicActive
+            default:
+                return appState.config.includeMicrophoneInSystemAudio
+            }
+        }()
+        let pill = Self.audioInputPillPresentation(mode: appState.activeAudioInputMode, includeMic: showDualMic)
+
+        let helpName = (appState.activeAudioInputMode == .systemAudio && showDualMic)
+            ? "System Audio + Microphone"
+            : appState.activeAudioInputMode.displayName
+        return Button(action: {
             appState.toggleAudioInputMode()
         }) {
             HStack(spacing: 3) {
-                Image(systemName: appState.activeAudioInputMode.iconName)
+                Image(systemName: pill.icon)
                     .font(.system(size: 8.5))
-                Text(appState.activeAudioInputMode.shortLabel)
+                Text(pill.label)
                     .font(.system(size: 9.5, weight: .semibold))
                     .lineLimit(1)
             }
@@ -377,7 +434,7 @@ public struct FloatingHUDView: View {
  //pending start when the mode is switched mid-.starting (see its doc comment), so a tap
  //here during.starting does something again instead of being blocked - fast repeated
  //taps just fast-forward to whichever mode was tapped last.
-        .help("Audio Input Source: \(appState.activeAudioInputMode.displayName) (Click to switch)")
+        .help("Audio Input Source: \(helpName) (Click to switch)")
     }
     
     private var liveStreamingBody: some View {

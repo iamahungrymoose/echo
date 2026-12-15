@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import AppKit
 import Combine
+import AVFoundation
 
 ///Central observable application state for Project Echo.
 ///Drives MenuBarExtra, FloatingHUD, and Preferences UI.
@@ -13,6 +14,7 @@ public final class AppState: ObservableObject {
     public let stateMachine: DictationStateMachine
     public let audioCapture: AudioCapture
     public let systemAudioCapture: any AudioInputSource
+    public let secondaryAudioCapture: AudioCapture
     public let outputManager: OutputManager
     
  //MARK: - Published Reactive UI State
@@ -39,7 +41,13 @@ public final class AppState: ObservableObject {
     @Published public var errorDetails: String? = nil
     @Published public var liveTransparencyAlert: String? = nil
     @Published public var liveAudioCapWarning: String? = nil
+    @Published public var secondaryMicStatus: String? = nil
+    @Published public var isSecondaryMicActive: Bool = false
     public weak var hudController: FloatingHUDController?
+
+    private var primaryMeterLevel: (rms: Float, peak: Float) = (0.0, 0.0)
+    private var secondaryMeterLevel: (rms: Float, peak: Float) = (0.0, 0.0)
+    private var lastWaveformAdvanceTime: CFTimeInterval = 0.0
     
  //Audio Devices & Hardware telemetry
     @Published public var availableDevices: [AudioInputDevice] = []
@@ -85,6 +93,7 @@ public final class AppState: ObservableObject {
         self.stateMachine = DictationStateMachine.shared
         self.audioCapture = DictationStateMachine.shared.audioCapture
         self.systemAudioCapture = DictationStateMachine.shared.systemAudioCapture
+        self.secondaryAudioCapture = DictationStateMachine.shared.secondaryAudioCapture
         self.activeAudioInputMode = initialConfig.audioInputMode
         self.outputManager = OutputManager.shared
         self.isDiarizationActive = initialConfig.speakerDiarizationDefault
@@ -135,27 +144,49 @@ public final class AppState: ObservableObject {
             }
         }
         
- //Bridge real-time amplitude levels to waveform bars from both mic and system audio
-        let updateAudioLevel: @Sendable (Float, Float) -> Void = { [weak self] rms, peak in
+ //Bridge real-time amplitude levels to waveform bars from primary (mic/system) and secondary mic sources
+        let updatePrimaryAudioLevel: @Sendable (Float, Float) -> Void = { [weak self] rms, peak in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 switch self.currentState {
                 case .recording, .streaming:
-                    self.audioLevelRMS = rms
-                    self.audioLevelPeak = peak
-                    
-                    var bars = self.waveformBars
-                    bars.removeFirst()
-                    let normalized = AppState.compandAudioLevel(rms: rms, peak: peak)
-                    bars.append(normalized)
-                    self.waveformBars = bars
+                    self.primaryMeterLevel = (rms, peak)
+                    let combinedRMS = max(self.primaryMeterLevel.rms, self.secondaryMeterLevel.rms)
+                    let combinedPeak = max(self.primaryMeterLevel.peak, self.secondaryMeterLevel.peak)
+                    self.pushCombinedAudioLevel(rms: combinedRMS, peak: combinedPeak)
                 default:
                     break
                 }
             }
         }
-        audioCapture.onAudioLevel = updateAudioLevel
-        systemAudioCapture.onAudioLevel = updateAudioLevel
+        let updateSecondaryAudioLevel: @Sendable (Float, Float) -> Void = { [weak self] rms, peak in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard case .streaming = self.currentState, self.isSecondaryMicActive else { return }
+                self.secondaryMeterLevel = (rms, peak)
+                let combinedRMS = max(self.primaryMeterLevel.rms, self.secondaryMeterLevel.rms)
+                let combinedPeak = max(self.primaryMeterLevel.peak, self.secondaryMeterLevel.peak)
+                self.pushCombinedAudioLevel(rms: combinedRMS, peak: combinedPeak)
+            }
+        }
+        audioCapture.onAudioLevel = updatePrimaryAudioLevel
+        systemAudioCapture.onAudioLevel = updatePrimaryAudioLevel
+        secondaryAudioCapture.onAudioLevel = updateSecondaryAudioLevel
+
+ //Bridge sticky secondary microphone status and active flag from LiveStreamingCoordinator
+ //Uses DispatchQueue.main.async (same FIFO queue as stateMachine state observers) so initial
+ //status messages posted during .starting cannot be reordered behind state transitions.
+        stateMachine.liveCoordinator.onSecondaryMicStatusChanged = { [weak self] status in
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.secondaryMicStatus = status
+                let active = self.stateMachine.liveCoordinator.isSecondaryMicActive
+                self.isSecondaryMicActive = active
+                if !active {
+                    self.secondaryMeterLevel = (0.0, 0.0)
+                }
+            }
+        }
 
  //Bridge transparency alerts from LiveStreamingCoordinator
         stateMachine.liveCoordinator.onTransparencyAlert = { [weak self] alert in
@@ -203,8 +234,37 @@ public final class AppState: ObservableObject {
                 self?.showHUDNotice("⚠️ \(message)")
             }
         }
+
+ //Bridge automatic audio source rollback (e.g. System Audio watchdog reverting to Microphone)
+        stateMachine.onAudioSourceReverted = { [weak self] mode in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.activeAudioInputMode = mode
+                self.isWaitingForSystemAudio = false
+                if self.config.audioInputMode != mode {
+                    self.updateConfig { $0.audioInputMode = mode }
+                }
+            }
+        }
     }
     
+    private func pushCombinedAudioLevel(rms: Float, peak: Float) {
+        self.audioLevelRMS = rms
+        self.audioLevelPeak = peak
+
+ //Rate-limit waveform bar advancement (~25 Hz / 40ms) so solo mic (2048 frames @ 48kHz = ~42.6ms)
+ //never skips frames while dual-source (System + Mic) callbacks stay capped at a smooth visual cadence.
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastWaveformAdvanceTime >= 0.04 else { return }
+        lastWaveformAdvanceTime = now
+
+        var bars = self.waveformBars
+        bars.removeFirst()
+        let normalized = AppState.compandAudioLevel(rms: rms, peak: peak)
+        bars.append(normalized)
+        self.waveformBars = bars
+    }
+
  ///Computes the visual waveform bar height using a perceptual companding curve.
  ///Maps quiet ambient room noise to baseline 0.15 and conversational speech (RMS 0.005-0.05)
  ///dynamically across [0.15, 1.0] so the waveform visibly animates instead of staying flat yellow.
@@ -220,11 +280,16 @@ public final class AppState: ObservableObject {
         case .idle:
             stopTimer()
             elapsedSeconds = 0.0
+            primaryMeterLevel = (0.0, 0.0)
+            secondaryMeterLevel = (0.0, 0.0)
+            lastWaveformAdvanceTime = 0.0
             audioLevelRMS = 0.0
             audioLevelPeak = 0.0
             waveformBars = Array(repeating: 0.15, count: 18)
             self.liveTransparencyAlert = nil
             self.liveAudioCapWarning = nil
+            self.secondaryMicStatus = nil
+            self.isSecondaryMicActive = false
             self.isWaitingForSystemAudio = false
             
  //Revert one-shot diarization override if it differed from default
@@ -244,6 +309,9 @@ public final class AppState: ObservableObject {
         case .starting:
             stopTimer()
             elapsedSeconds = 0.0
+            primaryMeterLevel = (0.0, 0.0)
+            secondaryMeterLevel = (0.0, 0.0)
+            lastWaveformAdvanceTime = 0.0
             audioLevelRMS = 0.0
             audioLevelPeak = 0.0
             waveformBars = Array(repeating: 0.15, count: 18)
@@ -253,10 +321,16 @@ public final class AppState: ObservableObject {
 
         case .finalizing, .transcribing:
             stopTimer()
+            primaryMeterLevel = (0.0, 0.0)
+            secondaryMeterLevel = (0.0, 0.0)
             self.isWaitingForSystemAudio = false
             
         case .error(let error):
             stopTimer()
+            primaryMeterLevel = (0.0, 0.0)
+            secondaryMeterLevel = (0.0, 0.0)
+            self.secondaryMicStatus = nil
+            self.isSecondaryMicActive = false
             self.isWaitingForSystemAudio = false
             self.errorMessage = "Recording Failed"
             self.errorDetails = error
@@ -551,9 +625,9 @@ public final class AppState: ObservableObject {
     
     public func selectMicrophone(id: String) {
         self.selectedDeviceID = id
-        config.selectedMicDeviceID = (id == "default" ? nil : id)
-        config.save()
+        updateConfig { $0.selectedMicDeviceID = (id == "default" ? nil : id) }
         audioCapture.setInputDevice(uid: config.selectedMicDeviceID)
+        secondaryAudioCapture.setInputDevice(uid: config.selectedMicDeviceID)
         self.hardwareSampleRate = audioCapture.currentHardwareSampleRate
  //this update dropped hardwareChannels when it added
  //the log line below, leaving the Hardware Telemetry pane's "Channel
@@ -723,6 +797,16 @@ public final class AppState: ObservableObject {
     public func toggleAudioInputMode() {
         let newMode: AudioInputMode = (config.audioInputMode == .microphone) ? .systemAudio : .microphone
         setAudioInputMode(newMode)
+    }
+
+    public func setIncludeMicrophoneInSystemAudio(_ enabled: Bool) {
+        updateConfig { $0.includeMicrophoneInSystemAudio = enabled }
+        AppLogger.shared.info("Include Microphone in System Audio toggled to \(enabled)", subsystem: "AppState")
+        if enabled && AVAudioApplication.shared.recordPermission == .undetermined {
+            Task {
+                _ = await AudioCapture.requestMicrophonePermission()
+            }
+        }
     }
 
  //MARK: - Clipboard Buffer

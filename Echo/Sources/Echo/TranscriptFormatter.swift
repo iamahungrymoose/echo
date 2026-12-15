@@ -422,6 +422,26 @@ public enum TranscriptFormatter {
             var lastAssignedSpeaker: String? = fallbackSpeaker
 
             for seg in transcriptSegments {
+                if seg.flags.contains("pinned_local_speaker") {
+                    var pinnedFlags = seg.flags.filter { $0 != "suppressed_hallucination" }
+                    if isFinal,
+                       WhisperEngine.isStandaloneOutroPhrase(seg.text),
+                       (seg.noSpeechProb ?? 0.0) > 0.25 {
+                        pinnedFlags.append("suppressed_hallucination")
+                    }
+                    mergedSegments.append(TranscriptSegment(
+                        text: seg.text,
+                        t0: seg.t0,
+                        t1: seg.t1,
+                        speakerId: seg.speakerId,
+                        qualityScore: nil,
+                        flags: pinnedFlags,
+                        source: seg.source,
+                        noSpeechProb: seg.noSpeechProb
+                    ))
+                    continue
+                }
+
                 let segStart = Double(seg.t0) / 100.0
                 let segEnd = Double(seg.t1) / 100.0
                 let segDuration = max(0.01, segEnd - segStart)
@@ -440,7 +460,8 @@ public enum TranscriptFormatter {
                         speakerId: provisionalSpeaker,
                         qualityScore: seg.qualityScore,
                         flags: flags,
-                        source: seg.source
+                        source: seg.source,
+                        noSpeechProb: seg.noSpeechProb
                     ))
                     continue
                 }
@@ -584,6 +605,26 @@ public enum TranscriptFormatter {
 
  //Case B: Diarization segments are empty (< 5s threshold or no acoustic clusters).
  //Audio without acoustic multi-speaker clusters remains single speaker (no synthetic alternation on pauses).
+        if isFinal && transcriptSegments.contains(where: { $0.flags.contains("pinned_local_speaker") }) {
+            return transcriptSegments.map { seg in
+                guard seg.flags.contains("pinned_local_speaker") else { return seg }
+                var pinnedFlags = seg.flags.filter { $0 != "suppressed_hallucination" }
+                if WhisperEngine.isStandaloneOutroPhrase(seg.text),
+                   (seg.noSpeechProb ?? 0.0) > 0.25 {
+                    pinnedFlags.append("suppressed_hallucination")
+                }
+                return TranscriptSegment(
+                    text: seg.text,
+                    t0: seg.t0,
+                    t1: seg.t1,
+                    speakerId: seg.speakerId,
+                    qualityScore: nil,
+                    flags: pinnedFlags,
+                    source: seg.source,
+                    noSpeechProb: seg.noSpeechProb
+                )
+            }
+        }
         return transcriptSegments
     }
     
@@ -593,6 +634,28 @@ public enum TranscriptFormatter {
         return sentenceTerminals.contains { trimmed.hasSuffix($0) }
     }
     
+ ///Returns true if a segment should be rendered in human-facing transcripts and relabeled Markdown files.
+ ///Segments retained only for sidecar diagnostics ("suppressed_hallucination" or unconfirmed high-noSpeechProb
+ ///standalone outro hallucinations) return false.
+    internal static func shouldRenderInTranscript(_ segment: TranscriptSegment) -> Bool {
+        let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if segment.flags.contains("suppressed_hallucination") { return false }
+        if WhisperEngine.isStandaloneOutroPhrase(trimmed) && (segment.noSpeechProb ?? 0.0) > 0.30 {
+ //If this segment has an acoustically confirmed diarized speaker assignment, keep it.
+ //Pinned local mic segments ("You") are device-attributed rather than acoustically diarized,
+ //so they still filter high-noSpeechProb (> 0.30) breath/noise outro hallucinations.
+            if let speaker = segment.speakerId,
+               !speaker.isEmpty,
+               !segment.flags.contains("no_acoustic_coverage"),
+               !segment.flags.contains("pinned_local_speaker") {
+                return true
+            }
+            return false
+        }
+        return true
+    }
+
  ///Formats an array of Whisper segments into formatted text with natural paragraph breaks
  ///and speaker labels if present.
  ///
@@ -607,20 +670,8 @@ public enum TranscriptFormatter {
         extendedPauseThreshold: Double = 3.0
     ) -> String {
  //Filter out completely blank segments, acoustically suppressed hallucinations,
- //and standalone outro hallucinations on non-diarized/dictation paths.
-        let validSegments = segments.filter {
-            let trimmed = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return false }
-            if $0.flags.contains("suppressed_hallucination") { return false }
-            if WhisperEngine.isStandaloneOutroPhrase(trimmed) && ($0.noSpeechProb ?? 0.0) > 0.30 {
- //If this segment has a confirmed speaker assignment with acoustic coverage, keep it
-                if let speaker = $0.speakerId, !speaker.isEmpty, !$0.flags.contains("no_acoustic_coverage") {
-                    return true
-                }
-                return false
-            }
-            return true
-        }
+ //and standalone outro hallucinations on non-diarized/dictation/pinned-mic paths.
+        let validSegments = segments.filter { shouldRenderInTranscript($0) }
         
         guard let first = validSegments.first else {
             return ""

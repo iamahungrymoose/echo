@@ -20,7 +20,7 @@ public struct ActivityStep: Identifiable, Equatable, Sendable {
 public final class ActivityOverlayState: ObservableObject {
     public static let shared = ActivityOverlayState()
     
-    @Published public var title: String = "Starting Project Echo"
+    @Published public var title: String = "Starting Echo"
     @Published public var isShuttingDown: Bool = false
     @Published public var steps: [ActivityStep] = []
     
@@ -53,7 +53,7 @@ public struct ActivityOverlayView: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(state.isShuttingDown ? EchoTheme.yellow : EchoTheme.green)
                 
-                Text(state.isShuttingDown ? "Shutting Down Project Echo" : "Starting Project Echo")
+                Text(state.isShuttingDown ? "Shutting Down Echo" : "Starting Echo")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(EchoTheme.onSlate)
                 
@@ -119,7 +119,7 @@ public final class ActivityOverlayController {
     public func show(isShutdown: Bool = false, steps: [String]) {
         let state = ActivityOverlayState.shared
         state.isShuttingDown = isShutdown
-        state.title = isShutdown ? "Shutting Down Project Echo" : "Starting Project Echo"
+        state.title = isShutdown ? "Shutting Down Echo" : "Starting Echo"
         state.setSteps(steps)
         
         if window == nil {
